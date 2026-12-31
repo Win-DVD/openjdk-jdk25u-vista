@@ -29,6 +29,258 @@
 #include <shlobj.h>
 #include <sun_awt_windows_WClipboard.h>
 
+static HWND g_compatClipboardViewerHwnd = NULL;
+static HWND g_compatNextClipboardViewer = NULL;
+
+// AddClipboardFormatListener
+static __inline BOOL WINAPI
+CompatAddClipboardFormatListener_Fallback(HWND hwnd)
+{
+    HWND next;
+
+    if (hwnd == NULL) {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    next = SetClipboardViewer(hwnd);
+    if (next == NULL && GetLastError() != ERROR_SUCCESS) {
+        return FALSE;
+    }
+
+    g_compatClipboardViewerHwnd = hwnd;
+    g_compatNextClipboardViewer = next;
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatAddClipboardFormatListener(HWND hwnd)
+{
+    typedef BOOL (WINAPI *PFN_AddClipboardFormatListener)(HWND);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_AddClipboardFormatListener pAddClipboardFormatListener = NULL;
+    PFN_AddClipboardFormatListener fn =
+        __atomic_load_n(&pAddClipboardFormatListener, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        PFN_AddClipboardFormatListener resolved = hUser32
+            ? (PFN_AddClipboardFormatListener)(void (*)(void))GetProcAddress(
+                  hUser32, "AddClipboardFormatListener")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatAddClipboardFormatListener_Fallback;
+        }
+
+        __atomic_store_n(&pAddClipboardFormatListener, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pAddClipboardFormatListener = NULL;
+    PFN_AddClipboardFormatListener fn =
+        (PFN_AddClipboardFormatListener)pAddClipboardFormatListener;
+
+    if (fn == NULL) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        PVOID resolved = hUser32
+            ? (PVOID)GetProcAddress(hUser32, "AddClipboardFormatListener")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatAddClipboardFormatListener_Fallback;
+        }
+
+        InterlockedExchangePointer(&pAddClipboardFormatListener, resolved);
+        fn = (PFN_AddClipboardFormatListener)resolved;
+    }
+#endif
+
+    return fn(hwnd);
+}
+// end AddClipboardFormatListener
+
+// RemoveClipboardFormatListener
+static __inline BOOL WINAPI
+CompatRemoveClipboardFormatListener_Fallback(HWND hwnd)
+{
+    HWND next;
+
+    if (hwnd == NULL) {
+        SetLastError(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+
+    next = (hwnd == g_compatClipboardViewerHwnd) ? g_compatNextClipboardViewer : NULL;
+    ChangeClipboardChain(hwnd, next);
+    if (hwnd == g_compatClipboardViewerHwnd) {
+        g_compatClipboardViewerHwnd = NULL;
+        g_compatNextClipboardViewer = NULL;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatRemoveClipboardFormatListener(HWND hwnd)
+{
+    typedef BOOL (WINAPI *PFN_RemoveClipboardFormatListener)(HWND);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_RemoveClipboardFormatListener pRemoveClipboardFormatListener = NULL;
+    PFN_RemoveClipboardFormatListener fn =
+        __atomic_load_n(&pRemoveClipboardFormatListener, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        PFN_RemoveClipboardFormatListener resolved = hUser32
+            ? (PFN_RemoveClipboardFormatListener)(void (*)(void))GetProcAddress(
+                  hUser32, "RemoveClipboardFormatListener")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatRemoveClipboardFormatListener_Fallback;
+        }
+
+        __atomic_store_n(&pRemoveClipboardFormatListener, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pRemoveClipboardFormatListener = NULL;
+    PFN_RemoveClipboardFormatListener fn =
+        (PFN_RemoveClipboardFormatListener)pRemoveClipboardFormatListener;
+
+    if (fn == NULL) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        PVOID resolved = hUser32
+            ? (PVOID)GetProcAddress(hUser32, "RemoveClipboardFormatListener")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatRemoveClipboardFormatListener_Fallback;
+        }
+
+        InterlockedExchangePointer(&pRemoveClipboardFormatListener, resolved);
+        fn = (PFN_RemoveClipboardFormatListener)resolved;
+    }
+#endif
+
+    return fn(hwnd);
+}
+// end RemoveClipboardFormatListener
+
+// GetUpdatedClipboardFormats
+static __inline BOOL WINAPI
+CompatGetUpdatedClipboardFormats_Fallback(
+    PUINT lpuiFormats,
+    UINT cFormats,
+    PUINT pcFormatsOut)
+{
+    BOOL openedHere = FALSE;
+    UINT total = 0;
+    UINT out = 0;
+    UINT fmt;
+    DWORD enumErr;
+
+    if (pcFormatsOut == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    *pcFormatsOut = 0;
+
+    if (GetOpenClipboardWindow() != AwtToolkit::GetInstance().GetHWnd()) {
+        if (!OpenClipboard(NULL)) {
+            return FALSE;
+        }
+        openedHere = TRUE;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    fmt = EnumClipboardFormats(0);
+    while (fmt != 0) {
+        if (lpuiFormats != NULL && out < cFormats) {
+            lpuiFormats[out] = fmt;
+            out++;
+        }
+        total++;
+        SetLastError(ERROR_SUCCESS);
+        fmt = EnumClipboardFormats(fmt);
+    }
+
+    enumErr = GetLastError();
+    if (openedHere) {
+        CloseClipboard();
+    }
+
+    if (enumErr != ERROR_SUCCESS) {
+        SetLastError(enumErr);
+        return FALSE;
+    }
+
+    *pcFormatsOut = total;
+
+    if (total > cFormats) {
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    SetLastError(ERROR_SUCCESS);
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatGetUpdatedClipboardFormats(
+    PUINT lpuiFormats,
+    UINT cFormats,
+    PUINT pcFormatsOut)
+{
+    typedef BOOL (WINAPI *PFN_GetUpdatedClipboardFormats)(PUINT, UINT, PUINT);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetUpdatedClipboardFormats pGetUpdatedClipboardFormats = NULL;
+    PFN_GetUpdatedClipboardFormats fn =
+        __atomic_load_n(&pGetUpdatedClipboardFormats, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        PFN_GetUpdatedClipboardFormats resolved = hUser32
+            ? (PFN_GetUpdatedClipboardFormats)(void (*)(void))GetProcAddress(
+                  hUser32, "GetUpdatedClipboardFormats")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetUpdatedClipboardFormats_Fallback;
+        }
+
+        __atomic_store_n(&pGetUpdatedClipboardFormats, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetUpdatedClipboardFormats = NULL;
+    PFN_GetUpdatedClipboardFormats fn =
+        (PFN_GetUpdatedClipboardFormats)pGetUpdatedClipboardFormats;
+
+    if (fn == NULL) {
+        HMODULE hUser32 = GetModuleHandleW(L"user32.dll");
+        PVOID resolved = hUser32
+            ? (PVOID)GetProcAddress(hUser32, "GetUpdatedClipboardFormats")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetUpdatedClipboardFormats_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetUpdatedClipboardFormats, resolved);
+        fn = (PFN_GetUpdatedClipboardFormats)resolved;
+    }
+#endif
+
+    return fn(lpuiFormats, cFormats, pcFormatsOut);
+}
+// end GetUpdatedClipboardFormats
+
 
 /************************************************************************
  * AwtClipboard fields
@@ -64,6 +316,23 @@ void AwtClipboard::WmClipboardUpdate(JNIEnv *env) {
     }
 }
 
+void AwtClipboard::WmDrawClipboard(JNIEnv *env, WPARAM wParam, LPARAM lParam) {
+    if (isClipboardViewerRegistered) {
+        WmClipboardUpdate(env);
+    }
+    if (g_compatNextClipboardViewer != NULL) {
+        ::SendMessage(g_compatNextClipboardViewer, WM_DRAWCLIPBOARD, wParam, lParam);
+    }
+}
+
+void AwtClipboard::WmChangeCbChain(HWND hwndRemove, HWND hwndNext) {
+    if (hwndRemove == g_compatNextClipboardViewer) {
+        g_compatNextClipboardViewer = hwndNext;
+    } else if (g_compatNextClipboardViewer != NULL) {
+        ::SendMessage(g_compatNextClipboardViewer, WM_CHANGECBCHAIN, (WPARAM)hwndRemove, (LPARAM)hwndNext);
+    }
+}
+
 void AwtClipboard::RegisterClipboardViewer(JNIEnv *env, jobject jclipboard) {
     if (isClipboardViewerRegistered) {
         return;
@@ -77,7 +346,7 @@ void AwtClipboard::RegisterClipboardViewer(JNIEnv *env, jobject jclipboard) {
             env->GetMethodID(cls, "handleContentsChanged", "()V");
     DASSERT(AwtClipboard::handleContentsChangedMID != NULL);
 
-    ::AddClipboardFormatListener(AwtToolkit::GetInstance().GetHWnd());
+    ::CompatAddClipboardFormatListener(AwtToolkit::GetInstance().GetHWnd());
     isClipboardViewerRegistered = TRUE;
 }
 
@@ -85,7 +354,7 @@ void AwtClipboard::UnregisterClipboardViewer(JNIEnv *env) {
     TRY;
 
     if (isClipboardViewerRegistered) {
-        ::RemoveClipboardFormatListener(AwtToolkit::GetInstance().GetHWnd());
+        ::CompatRemoveClipboardFormatListener(AwtToolkit::GetInstance().GetHWnd());
         isClipboardViewerRegistered = FALSE;
     }
 
@@ -298,7 +567,7 @@ Java_sun_awt_windows_WClipboard_getClipboardFormats
     unsigned int pcFormatsOut = 0;
     unsigned int lpuiFormats[128] = { 0 };
 
-    VERIFY(::GetUpdatedClipboardFormats(lpuiFormats, 128, &pcFormatsOut));
+    VERIFY(::CompatGetUpdatedClipboardFormats(lpuiFormats, 128, &pcFormatsOut));
 
     jlongArray formats = env->NewLongArray(pcFormatsOut);
     if (formats == NULL) {

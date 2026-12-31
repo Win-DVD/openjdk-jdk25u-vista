@@ -41,6 +41,7 @@
 #include "os_windows.inline.hpp"
 #include "prims/jniFastGetField.hpp"
 #include "prims/jvm_misc.hpp"
+#include "prims/upcallLinker.hpp"
 #include "runtime/arguments.hpp"
 #include "runtime/atomic.hpp"
 #include "runtime/globals.hpp"
@@ -76,6 +77,7 @@
 #include "utilities/macros.hpp"
 #include "utilities/permitForbiddenFunctions.hpp"
 #include "utilities/population_count.hpp"
+#include "utilities/threadLocalValue.hpp"
 #include "utilities/vmError.hpp"
 #include "windbghelp.hpp"
 #if INCLUDE_JFR
@@ -132,6 +134,759 @@ static FILETIME process_kernel_time;
   #error "Unknown CPU"
 #endif
 
+// GetTickCount64 
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64_Fallback(void)
+{
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    typedef struct {
+        ULONG LowPart;
+        LONG High1Time;
+        LONG High2Time;
+    } COMPAT_KSYSTEM_TIME;
+
+    const volatile COMPAT_KSYSTEM_TIME *interruptTime =
+        (const volatile COMPAT_KSYSTEM_TIME *)(ULONG_PTR)0x7FFE0008;
+    LONG high1, high2;
+    ULONG low;
+
+    do {
+        high1 = interruptTime->High1Time;
+        low   = interruptTime->LowPart;
+        high2 = interruptTime->High2Time;
+    } while (high1 != high2);
+
+    return ((((ULONGLONG)(ULONG)high1) << 32) | (ULONGLONG)low) / 10000ULL;
+#else
+    return (ULONGLONG)GetTickCount();
+#endif
+}
+
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64(void)
+{
+    typedef ULONGLONG (WINAPI *PFN_GetTickCount64)(VOID);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetTickCount64 pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = __atomic_load_n(&pGetTickCount64, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetTickCount64 resolved = hKernel32
+            ? (PFN_GetTickCount64)(void (*)(void))GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetTickCount64_Fallback;
+        }
+
+        __atomic_store_n(&pGetTickCount64, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = (PFN_GetTickCount64)pGetTickCount64;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetTickCount64_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetTickCount64, resolved);
+        fn = (PFN_GetTickCount64)resolved;
+    }
+#endif
+
+    return fn();
+}
+// end GetTickCount64
+
+// InitOnceExecuteOnce
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#ifndef COMPAT_INIT_ONCE_DEFINED
+#define COMPAT_INIT_ONCE_DEFINED
+typedef union _RTL_RUN_ONCE {
+    PVOID Ptr;
+} RTL_RUN_ONCE, *PRTL_RUN_ONCE;
+typedef RTL_RUN_ONCE INIT_ONCE, *PINIT_ONCE, *LPINIT_ONCE;
+typedef BOOL (WINAPI *PINIT_ONCE_FN)(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context);
+#ifndef INIT_ONCE_STATIC_INIT
+#define INIT_ONCE_STATIC_INIT {0}
+#endif
+#endif
+#endif
+
+static __inline ULONG_PTR
+CompatInitOnceLoadAcquire(PINIT_ONCE InitOnce)
+{
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    return (ULONG_PTR)__atomic_load_n(&InitOnce->Ptr, __ATOMIC_ACQUIRE);
+#else
+    return (ULONG_PTR)(*(PVOID volatile *)&InitOnce->Ptr);
+#endif
+}
+
+static __inline BOOL WINAPI
+CompatInitOnceExecuteOnce_Fallback(
+    PINIT_ONCE InitOnce,
+    PINIT_ONCE_FN InitFn,
+    PVOID Parameter,
+    LPVOID *Context)
+{
+    unsigned int spins = 0;
+
+    if (InitOnce == NULL || InitFn == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    for (;;) {
+        ULONG_PTR val = CompatInitOnceLoadAcquire(InitOnce);
+
+        switch (val & (ULONG_PTR)3) {
+        case 2:
+            if (Context != NULL) {
+                *Context = (PVOID)(val & ~(ULONG_PTR)3);
+            }
+            return TRUE;
+
+        case 0:
+            if (val != 0) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (InterlockedCompareExchangePointer(
+                    &InitOnce->Ptr, (PVOID)(ULONG_PTR)1, NULL) == NULL) {
+                PVOID ctx = NULL;
+                BOOL ok = InitFn(InitOnce, Parameter, &ctx);
+
+                if (ok) {
+                    if (((ULONG_PTR)ctx & (ULONG_PTR)3) != 0) {
+                        InterlockedExchangePointer(&InitOnce->Ptr, NULL);
+                        SetLastError(ERROR_INVALID_PARAMETER);
+                        return FALSE;
+                    }
+                    InterlockedExchangePointer(
+                        &InitOnce->Ptr, (PVOID)((ULONG_PTR)ctx | (ULONG_PTR)2));
+                    if (Context != NULL) {
+                        *Context = ctx;
+                    }
+                    return TRUE;
+                } else {
+                    DWORD err = GetLastError();
+                    InterlockedExchangePointer(&InitOnce->Ptr, NULL);
+                    SetLastError(err != ERROR_SUCCESS ? err : ERROR_GEN_FAILURE);
+                    return FALSE;
+                }
+            }
+            break;
+
+        case 1:
+            if (val != 1) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (spins < 32) {
+                spins++;
+                YieldProcessor();
+            } else if (!SwitchToThread()) {
+                Sleep(1);
+            }
+            break;
+
+        default:
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+}
+
+static __inline BOOL WINAPI
+CompatInitOnceExecuteOnce(
+    PINIT_ONCE InitOnce,
+    PINIT_ONCE_FN InitFn,
+    PVOID Parameter,
+    LPVOID *Context)
+{
+    typedef BOOL (WINAPI *PFN_InitOnceExecuteOnce)(
+        PINIT_ONCE, PINIT_ONCE_FN, PVOID, LPVOID *);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_InitOnceExecuteOnce pInitOnceExecuteOnce = NULL;
+    PFN_InitOnceExecuteOnce fn =
+        __atomic_load_n(&pInitOnceExecuteOnce, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_InitOnceExecuteOnce resolved = hKernel32
+            ? (PFN_InitOnceExecuteOnce)(void (*)(void))GetProcAddress(
+                  hKernel32, "InitOnceExecuteOnce")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatInitOnceExecuteOnce_Fallback;
+        }
+
+        __atomic_store_n(&pInitOnceExecuteOnce, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pInitOnceExecuteOnce = NULL;
+    PFN_InitOnceExecuteOnce fn =
+        (PFN_InitOnceExecuteOnce)pInitOnceExecuteOnce;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "InitOnceExecuteOnce")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatInitOnceExecuteOnce_Fallback;
+        }
+
+        InterlockedExchangePointer(&pInitOnceExecuteOnce, resolved);
+        fn = (PFN_InitOnceExecuteOnce)resolved;
+    }
+#endif
+
+    return fn(InitOnce, InitFn, Parameter, Context);
+}
+// end InitOnceExecuteOnce
+
+// GetFinalPathNameByHandleW
+static __inline DWORD WINAPI
+CompatGetFinalPathNameByHandleW_Fallback(
+    HANDLE hFile,
+    LPWSTR lpszFilePath,
+    DWORD cchFilePath,
+    DWORD dwFlags)
+{
+    typedef LONG NTSTATUS;
+    typedef struct _COMPAT_GFP_UNICODE_STRING {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR  Buffer;
+    } COMPAT_GFP_UNICODE_STRING;
+    typedef struct _COMPAT_GFP_OBJECT_NAME_INFORMATION {
+        COMPAT_GFP_UNICODE_STRING Name;
+    } COMPAT_GFP_OBJECT_NAME_INFORMATION;
+    typedef NTSTATUS (NTAPI *PFN_NtQueryObject)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_NtQueryObject pNtQueryObject = NULL;
+    PFN_NtQueryObject fnQuery = __atomic_load_n(&pNtQueryObject, __ATOMIC_ACQUIRE);
+
+    if (fnQuery == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        fnQuery = hNtdll
+            ? (PFN_NtQueryObject)(void (*)(void))GetProcAddress(hNtdll, "NtQueryObject")
+            : NULL;
+        __atomic_store_n(&pNtQueryObject, fnQuery, __ATOMIC_RELEASE);
+    }
+#else
+    static PVOID volatile pNtQueryObject = NULL;
+    PFN_NtQueryObject fnQuery = (PFN_NtQueryObject)pNtQueryObject;
+
+    if (fnQuery == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PVOID resolvedQuery = hNtdll ? (PVOID)GetProcAddress(hNtdll, "NtQueryObject") : NULL;
+        InterlockedExchangePointer(&pNtQueryObject, resolvedQuery);
+        fnQuery = (PFN_NtQueryObject)resolvedQuery;
+    }
+#endif
+
+    COMPAT_GFP_OBJECT_NAME_INFORMATION* oni = NULL;
+    ULONG bufSize = 1024;
+    ULONG need = 0;
+    NTSTATUS st;
+    DWORD ntLen;
+    WCHAR* ntPath;
+    WCHAR* finalPath = NULL;
+    DWORD outChars;
+
+    if (hFile == NULL || hFile == INVALID_HANDLE_VALUE) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+
+    if (fnQuery == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
+    }
+
+    for (;;) {
+        oni = (COMPAT_GFP_OBJECT_NAME_INFORMATION*)HeapAlloc(GetProcessHeap(), 0, bufSize);
+        if (oni == NULL) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        }
+        need = 0;
+        st = fnQuery(hFile, 1UL, oni, bufSize, &need);
+        if (st >= 0) {
+            break;
+        }
+        HeapFree(GetProcessHeap(), 0, oni);
+        oni = NULL;
+        if ((ULONG)st == 0xC0000004UL || (ULONG)st == 0x80000005UL || (ULONG)st == 0xC0000023UL) {
+            ULONG nextSize = (need > bufSize) ? need : (bufSize * 2);
+            if (nextSize <= bufSize || nextSize > 262144UL) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return 0;
+            }
+            bufSize = nextSize;
+            continue;
+        }
+        SetLastError(ERROR_GEN_FAILURE);
+        return 0;
+    }
+
+    if (oni->Name.Buffer == NULL || oni->Name.Length == 0) {
+        HeapFree(GetProcessHeap(), 0, oni);
+        SetLastError(ERROR_GEN_FAILURE);
+        return 0;
+    }
+
+    ntLen = (DWORD)(oni->Name.Length / sizeof(WCHAR));
+    ntPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, ((size_t)ntLen + 1) * sizeof(WCHAR));
+    if (ntPath == NULL) {
+        HeapFree(GetProcessHeap(), 0, oni);
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+
+    memcpy(ntPath, oni->Name.Buffer, (size_t)ntLen * sizeof(WCHAR));
+    ntPath[ntLen] = L'\0';
+    HeapFree(GetProcessHeap(), 0, oni);
+
+    if ((dwFlags & 0x2UL) != 0) {
+        finalPath = ntPath;
+        ntPath = NULL;
+    } else if (_wcsnicmp(ntPath, L"\\Device\\Mup\\", 12) == 0) {
+        const WCHAR* tail = ntPath + 12;
+        size_t tailLen = wcslen(tail);
+        if ((dwFlags & 0x4UL) != 0) {
+            finalPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (1 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                finalPath[0] = L'\\';
+                memcpy(finalPath + 1, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        } else {
+            finalPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (8 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                memcpy(finalPath, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR));
+                memcpy(finalPath + 8, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        }
+    } else if (_wcsnicmp(ntPath, L"\\Device\\LanmanRedirector\\", 25) == 0) {
+        const WCHAR* tail = ntPath + 25;
+        size_t tailLen;
+        if (tail[0] == L';') {
+            const WCHAR* slash = wcschr(tail, L'\\');
+            if (slash != NULL) {
+                tail = slash + 1;
+            }
+        }
+        tailLen = wcslen(tail);
+        if ((dwFlags & 0x4UL) != 0) {
+            finalPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (1 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                finalPath[0] = L'\\';
+                memcpy(finalPath + 1, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        } else {
+            finalPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (8 + tailLen + 1) * sizeof(WCHAR));
+            if (finalPath != NULL) {
+                memcpy(finalPath, L"\\\\?\\UNC\\", 8 * sizeof(WCHAR));
+                memcpy(finalPath + 8, tail, (tailLen + 1) * sizeof(WCHAR));
+            }
+        }
+    } else {
+        WCHAR drives[512];
+        DWORD dlen = GetLogicalDriveStringsW((DWORD)(sizeof(drives) / sizeof(drives[0])) - 1, drives);
+        if (dlen != 0 && dlen < (DWORD)(sizeof(drives) / sizeof(drives[0]))) {
+            WCHAR* p = drives;
+            while (*p) {
+                WCHAR drive[3];
+                WCHAR dev[512];
+
+                drive[0] = p[0];
+                drive[1] = L':';
+                drive[2] = L'\0';
+
+                if (QueryDosDeviceW(drive, dev, (DWORD)(sizeof(dev) / sizeof(dev[0]))) != 0) {
+                    size_t devLen = wcslen(dev);
+                    if (devLen > 0 &&
+                        _wcsnicmp(ntPath, dev, devLen) == 0 &&
+                        (ntPath[devLen] == L'\\' || ntPath[devLen] == L'\0')) {
+                        const WCHAR* tail = ntPath + devLen;
+                        size_t tailLen = wcslen(tail);
+                        if ((dwFlags & 0x4UL) != 0) {
+                            finalPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (tailLen + 1) * sizeof(WCHAR));
+                            if (finalPath != NULL) {
+                                memcpy(finalPath, tail, (tailLen + 1) * sizeof(WCHAR));
+                            }
+                        } else {
+                            finalPath = (WCHAR*)HeapAlloc(GetProcessHeap(), 0, (6 + tailLen + 1) * sizeof(WCHAR));
+                            if (finalPath != NULL) {
+                                memcpy(finalPath, L"\\\\?\\", 4 * sizeof(WCHAR));
+                                finalPath[4] = drive[0];
+                                finalPath[5] = L':';
+                                memcpy(finalPath + 6, tail, (tailLen + 1) * sizeof(WCHAR));
+                            }
+                        }
+                        break;
+                    }
+                }
+
+                p += wcslen(p) + 1;
+            }
+        }
+    }
+
+    if (ntPath != NULL) {
+        HeapFree(GetProcessHeap(), 0, ntPath);
+    }
+
+    if (finalPath == NULL) {
+        SetLastError(ERROR_GEN_FAILURE);
+        return 0;
+    }
+
+    outChars = (DWORD)wcslen(finalPath);
+
+    if (lpszFilePath == NULL || cchFilePath == 0 || cchFilePath <= outChars) {
+        HeapFree(GetProcessHeap(), 0, finalPath);
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return outChars + 1;
+    }
+
+    memcpy(lpszFilePath, finalPath, (size_t)outChars * sizeof(WCHAR));
+    lpszFilePath[outChars] = L'\0';
+
+    HeapFree(GetProcessHeap(), 0, finalPath);
+    return outChars;
+}
+
+static __inline DWORD WINAPI
+CompatGetFinalPathNameByHandleW(
+    HANDLE hFile,
+    LPWSTR lpszFilePath,
+    DWORD cchFilePath,
+    DWORD dwFlags)
+{
+    typedef DWORD (WINAPI *PFN_GetFinalPathNameByHandleW)(HANDLE, LPWSTR, DWORD, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetFinalPathNameByHandleW pGetFinalPathNameByHandleW = NULL;
+    PFN_GetFinalPathNameByHandleW fn =
+        __atomic_load_n(&pGetFinalPathNameByHandleW, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetFinalPathNameByHandleW resolved = hKernel32
+            ? (PFN_GetFinalPathNameByHandleW)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetFinalPathNameByHandleW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetFinalPathNameByHandleW_Fallback;
+        }
+
+        __atomic_store_n(&pGetFinalPathNameByHandleW, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetFinalPathNameByHandleW = NULL;
+    PFN_GetFinalPathNameByHandleW fn =
+        (PFN_GetFinalPathNameByHandleW)pGetFinalPathNameByHandleW;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetFinalPathNameByHandleW")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetFinalPathNameByHandleW_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetFinalPathNameByHandleW, resolved);
+        fn = (PFN_GetFinalPathNameByHandleW)resolved;
+    }
+#endif
+
+    return fn(hFile, lpszFilePath, cchFilePath, dwFlags);
+}
+// end GetFinalPathNameByHandleW
+
+// VirtualAllocExNuma
+static __inline LPVOID WINAPI
+CompatVirtualAllocExNuma_Fallback(
+    HANDLE hProcess,
+    LPVOID lpAddress,
+    SIZE_T dwSize,
+    DWORD  flAllocationType,
+    DWORD  flProtect,
+    DWORD  nndPreferred)
+{
+    (void)nndPreferred;
+    return VirtualAllocEx(hProcess, lpAddress, dwSize, flAllocationType, flProtect);
+}
+
+static __inline LPVOID WINAPI
+CompatVirtualAllocExNuma(
+    HANDLE hProcess,
+    LPVOID lpAddress,
+    SIZE_T dwSize,
+    DWORD  flAllocationType,
+    DWORD  flProtect,
+    DWORD  nndPreferred)
+{
+    typedef LPVOID (WINAPI *PFN_VirtualAllocExNuma)(HANDLE, LPVOID, SIZE_T, DWORD, DWORD, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_VirtualAllocExNuma pVirtualAllocExNuma = NULL;
+    PFN_VirtualAllocExNuma fn = __atomic_load_n(&pVirtualAllocExNuma, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_VirtualAllocExNuma resolved = hKernel32
+            ? (PFN_VirtualAllocExNuma)(void (*)(void))GetProcAddress(
+                  hKernel32, "VirtualAllocExNuma")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatVirtualAllocExNuma_Fallback;
+        }
+
+        __atomic_store_n(&pVirtualAllocExNuma, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pVirtualAllocExNuma = NULL;
+    PFN_VirtualAllocExNuma fn = (PFN_VirtualAllocExNuma)pVirtualAllocExNuma;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "VirtualAllocExNuma")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatVirtualAllocExNuma_Fallback;
+        }
+
+        InterlockedExchangePointer(&pVirtualAllocExNuma, resolved);
+        fn = (PFN_VirtualAllocExNuma)resolved;
+    }
+#endif
+
+    return fn(hProcess, lpAddress, dwSize, flAllocationType, flProtect, nndPreferred);
+}
+// end VirtualAllocExNuma
+
+// GetActiveProcessorCount
+static __inline DWORD WINAPI
+CompatGetActiveProcessorCount_Fallback(WORD GroupNumber)
+{
+    DWORD saved_le = GetLastError();
+
+    if (GroupNumber == ALL_PROCESSOR_GROUPS || GroupNumber == 0) {
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        SetLastError(saved_le);
+        return si.dwNumberOfProcessors;
+    }
+
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+}
+
+static __inline DWORD WINAPI
+CompatGetActiveProcessorCount(WORD GroupNumber)
+{
+    typedef DWORD (WINAPI *PFN_GetActiveProcessorCount)(WORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetActiveProcessorCount pGetActiveProcessorCount = NULL;
+    PFN_GetActiveProcessorCount fn =
+        __atomic_load_n(&pGetActiveProcessorCount, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetActiveProcessorCount resolved = hKernel32
+            ? (PFN_GetActiveProcessorCount)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetActiveProcessorCount")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetActiveProcessorCount_Fallback;
+        }
+
+        __atomic_store_n(&pGetActiveProcessorCount, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetActiveProcessorCount = NULL;
+    PFN_GetActiveProcessorCount fn =
+        (PFN_GetActiveProcessorCount)pGetActiveProcessorCount;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetActiveProcessorCount")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetActiveProcessorCount_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetActiveProcessorCount, resolved);
+        fn = (PFN_GetActiveProcessorCount)resolved;
+    }
+#endif
+
+    return fn(GroupNumber);
+}
+// end GetActiveProcessorCount
+
+// GetProcessGroupAffinity
+static __inline BOOL WINAPI
+CompatGetProcessGroupAffinity_Fallback(
+    HANDLE hProcess,
+    PUSHORT GroupCount,
+    PUSHORT GroupArray)
+{
+    DWORD saved_le;
+
+    (void)hProcess;
+
+    if (GroupCount == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    saved_le = GetLastError();
+
+    if (GroupArray == NULL || *GroupCount < 1) {
+        *GroupCount = 1;
+        SetLastError(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+
+    GroupArray[0] = 0;
+    *GroupCount = 1;
+
+    SetLastError(saved_le);
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatGetProcessGroupAffinity(
+    HANDLE hProcess,
+    PUSHORT GroupCount,
+    PUSHORT GroupArray)
+{
+    typedef BOOL (WINAPI *PFN_GetProcessGroupAffinity)(HANDLE, PUSHORT, PUSHORT);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetProcessGroupAffinity pGetProcessGroupAffinity = NULL;
+    PFN_GetProcessGroupAffinity fn =
+        __atomic_load_n(&pGetProcessGroupAffinity, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetProcessGroupAffinity resolved = hKernel32
+            ? (PFN_GetProcessGroupAffinity)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetProcessGroupAffinity")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetProcessGroupAffinity_Fallback;
+        }
+
+        __atomic_store_n(&pGetProcessGroupAffinity, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetProcessGroupAffinity = NULL;
+    PFN_GetProcessGroupAffinity fn =
+        (PFN_GetProcessGroupAffinity)pGetProcessGroupAffinity;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetProcessGroupAffinity")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetProcessGroupAffinity_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetProcessGroupAffinity, resolved);
+        fn = (PFN_GetProcessGroupAffinity)resolved;
+    }
+#endif
+
+    return fn(hProcess, GroupCount, GroupArray);
+}
+// end GetProcessGroupAffinity
+
+// GetLargePageMinimum
+static __inline SIZE_T WINAPI
+CompatGetLargePageMinimum_Fallback(void)
+{
+    return 0;
+}
+
+static __inline SIZE_T WINAPI
+CompatGetLargePageMinimum(void)
+{
+    typedef SIZE_T (WINAPI *PFN_GetLargePageMinimum)(void);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetLargePageMinimum pGetLargePageMinimum = NULL;
+    PFN_GetLargePageMinimum fn =
+        __atomic_load_n(&pGetLargePageMinimum, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetLargePageMinimum resolved = hKernel32
+            ? (PFN_GetLargePageMinimum)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetLargePageMinimum_Fallback;
+        }
+
+        __atomic_store_n(&pGetLargePageMinimum, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetLargePageMinimum = NULL;
+    PFN_GetLargePageMinimum fn =
+        (PFN_GetLargePageMinimum)pGetLargePageMinimum;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetLargePageMinimum_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetLargePageMinimum, resolved);
+        fn = (PFN_GetLargePageMinimum)resolved;
+    }
+#endif
+
+    return fn();
+}
+// end GetLargePageMinimum
+
 #if defined(USE_VECTORED_EXCEPTION_HANDLING)
 PVOID  topLevelVectoredExceptionHandler = nullptr;
 LPTOP_LEVEL_EXCEPTION_FILTER previousUnhandledExceptionFilter = nullptr;
@@ -167,7 +922,14 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved) {
   case DLL_PROCESS_ATTACH:
     windows_preinit(hinst);
     break;
+  case DLL_THREAD_DETACH:
+    thread_local_value_on_thread_detach();
+    UpcallLinker::on_thread_detach();
+    break;
   case DLL_PROCESS_DETACH:
+    if (reserved == nullptr) {
+      thread_local_value_on_process_detach();
+    }
     windows_atexit();
     break;
   default:
@@ -229,7 +991,7 @@ static BOOL virtualFree(LPVOID lpAddress, SIZE_T dwSize, DWORD  dwFreeType) {
 // Logging wrapper for VirtualAllocExNuma
 static LPVOID virtualAllocExNuma(HANDLE hProcess, LPVOID lpAddress, SIZE_T dwSize, DWORD  flAllocationType,
                                  DWORD  flProtect, DWORD  nndPreferred) {
-  LPVOID result = ::VirtualAllocExNuma(hProcess, lpAddress, dwSize, flAllocationType, flProtect, nndPreferred);
+  LPVOID result = ::CompatVirtualAllocExNuma(hProcess, lpAddress, dwSize, flAllocationType, flProtect, nndPreferred);
   if (result != nullptr) {
     log_trace(os)("VirtualAllocExNuma(" PTR_FORMAT ", %zu, %x, %x, %x) returned " PTR_FORMAT "%s.",
                   p2i(lpAddress), dwSize, flAllocationType, flProtect, nndPreferred, p2i(result),
@@ -975,7 +1737,7 @@ int os::active_processor_count() {
   bool use_process_affinity_mask = false;
   bool got_process_group_affinity = false;
 
-  if (GetProcessGroupAffinity(GetCurrentProcess(), &group_count, nullptr) == 0) {
+  if (CompatGetProcessGroupAffinity(GetCurrentProcess(), &group_count, nullptr) == 0) {
     DWORD last_error = GetLastError();
     if (last_error == ERROR_INSUFFICIENT_BUFFER) {
       if (group_count > 0) {
@@ -1920,7 +2682,7 @@ void os::print_os_info_brief(outputStream* st) {
 }
 
 void os::win32::print_uptime_info(outputStream* st) {
-  unsigned long long ticks = GetTickCount64();
+  unsigned long long ticks = CompatGetTickCount64();
   os::print_dhm(st, "OS uptime:", ticks/1000);
 }
 
@@ -3127,7 +3889,7 @@ size_t os::win32::large_page_init_decide_size() {
     return 0;
   }
 
-  size_t size = GetLargePageMinimum();
+  size_t size = CompatGetLargePageMinimum();
   if (size == 0) {
     WARN("Large page is not supported by the processor.");
     return 0;
@@ -3165,7 +3927,7 @@ void os::large_page_init() {
   if (_large_page_size > default_page_size) {
 #if !defined(IA32)
     if (EnableAllLargePageSizesForWindows) {
-      size_t min_size = GetLargePageMinimum();
+      size_t min_size = CompatGetLargePageMinimum();
 
       // Populate _page_sizes with large page sizes less than or equal to _large_page_size, ensuring each page size is double the size of the previous one.
       for (size_t page_size = min_size; page_size < _large_page_size; page_size *= 2) {
@@ -3444,7 +4206,7 @@ char* os::pd_reserve_memory_special(size_t bytes, size_t alignment, size_t page_
   }
 
   // Ensure GetLargePageMinimum() returns a valid positive value
-  size_t large_page_min = GetLargePageMinimum();
+  size_t large_page_min = CompatGetLargePageMinimum();
   if (large_page_min <= 0) {
     return nullptr;
   }
@@ -4109,7 +4871,7 @@ void os::win32::initialize_system_info() {
   DWORD processors = 0;
   bool schedules_all_processor_groups = win32::is_windows_11_or_greater() || win32::is_windows_server_2022_or_greater();
   if (schedules_all_processor_groups) {
-    processors = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+    processors = CompatGetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
     if (processors == 0) {
       char buf[512];
       size_t buf_len = os::lasterror(buf, sizeof(buf));
@@ -4226,7 +4988,7 @@ static void exit_process_or_thread(Ept what, int exit_code) {
     bool registered = false;
 
     // The first thread that reached this point, initializes the critical section.
-    if (!InitOnceExecuteOnce(&init_once_crit_sect, init_crit_sect_call, &crit_sect, nullptr)) {
+    if (!CompatInitOnceExecuteOnce(&init_once_crit_sect, init_crit_sect_call, &crit_sect, nullptr)) {
       warning("crit_sect initialization failed in %s: %d\n", __FILE__, __LINE__);
     } else if (Atomic::load_acquire(&process_exiting) == 0) {
       if (what != EPT_THREAD) {
@@ -4652,7 +5414,7 @@ static WCHAR* get_path_to_target(const wchar_t* wide_path) {
   }
 
   // Returned value includes the terminating null character.
-  const size_t target_path_size = ::GetFinalPathNameByHandleW(hFile, nullptr, 0,
+  const size_t target_path_size = ::CompatGetFinalPathNameByHandleW(hFile, nullptr, 0,
                                                               FILE_NAME_NORMALIZED);
   if (target_path_size == 0) {
     errno = ::GetLastError();
@@ -4663,7 +5425,7 @@ static WCHAR* get_path_to_target(const wchar_t* wide_path) {
   WCHAR* path_to_target = NEW_C_HEAP_ARRAY(WCHAR, target_path_size, mtInternal);
 
   // The returned size is the length excluding the terminating null character.
-  const size_t res = ::GetFinalPathNameByHandleW(hFile, path_to_target, static_cast<DWORD>(target_path_size),
+  const size_t res = ::CompatGetFinalPathNameByHandleW(hFile, path_to_target, static_cast<DWORD>(target_path_size),
                                                  FILE_NAME_NORMALIZED);
   if (res != target_path_size - 1) {
     errno = ::GetLastError();
@@ -5702,7 +6464,7 @@ PlatformMutex::~PlatformMutex() {
 }
 
 PlatformMonitor::PlatformMonitor() {
-  InitializeConditionVariable(&_cond);
+  CompatInitializeConditionVariable(&_cond);
 }
 
 PlatformMonitor::~PlatformMonitor() {
@@ -5716,7 +6478,7 @@ int PlatformMonitor::wait(uint64_t millis) {
   if (millis > UINT_MAX) {
     millis = UINT_MAX;
   }
-  int status = SleepConditionVariableCS(&_cond, &_mutex,
+  int status = CompatSleepConditionVariableCS(&_cond, &_mutex,
                                         millis == 0 ? INFINITE : (DWORD)millis);
   if (status != 0) {
     ret = OS_OK;

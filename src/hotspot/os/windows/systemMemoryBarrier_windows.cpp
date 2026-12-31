@@ -27,10 +27,20 @@
 #include <windows.h>  // do not reorder
 #include <processthreadsapi.h>
 
+typedef VOID (WINAPI *PFN_FlushProcessWriteBuffers)(VOID);
+
+static PFN_FlushProcessWriteBuffers pFlushProcessWriteBuffers = nullptr;
+
 bool WindowsSystemMemoryBarrier::initialize() {
-  return true;
+  HMODULE hKernel32 = GetModuleHandle(TEXT("kernel32.dll"));
+  if (hKernel32 != nullptr) {
+    pFlushProcessWriteBuffers = (PFN_FlushProcessWriteBuffers)
+        GetProcAddress(hKernel32, "FlushProcessWriteBuffers");
+  }
+
+  return pFlushProcessWriteBuffers != nullptr;
 }
 
 void WindowsSystemMemoryBarrier::emit() {
-  FlushProcessWriteBuffers();
+  pFlushProcessWriteBuffers();
 }

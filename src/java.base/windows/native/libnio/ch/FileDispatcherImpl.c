@@ -38,6 +38,349 @@
 
 #include <Mswsock.h> // Requires Mswsock.lib
 
+// SetFileInformationByHandle
+static __inline BOOL WINAPI
+CompatSetFileInformationByHandle_Fallback(
+    HANDLE hFile,
+    FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
+    LPVOID lpFileInformation,
+    DWORD dwBufferSize)
+{
+    typedef struct _COMPAT_SFIBH_IO_STATUS_BLOCK {
+        LONG Status;
+        ULONG_PTR Information;
+    } COMPAT_SFIBH_IO_STATUS_BLOCK;
+    typedef LONG (NTAPI *PFN_NtSetInformationFile)(
+        HANDLE, COMPAT_SFIBH_IO_STATUS_BLOCK*, PVOID, ULONG, ULONG);
+    typedef ULONG (WINAPI *PFN_RtlNtStatusToDosError)(LONG);
+
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_NtSetInformationFile pNtSetInformationFile = NULL;
+    static PFN_RtlNtStatusToDosError pRtlNtStatusToDosError = NULL;
+    PFN_NtSetInformationFile fnSet = __atomic_load_n(&pNtSetInformationFile, __ATOMIC_ACQUIRE);
+    PFN_RtlNtStatusToDosError fnErr = __atomic_load_n(&pRtlNtStatusToDosError, __ATOMIC_ACQUIRE);
+
+    if (fnSet == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        fnSet = hNtdll
+            ? (PFN_NtSetInformationFile)(void (*)(void))GetProcAddress(hNtdll, "NtSetInformationFile")
+            : NULL;
+        fnErr = hNtdll
+            ? (PFN_RtlNtStatusToDosError)(void (*)(void))GetProcAddress(hNtdll, "RtlNtStatusToDosError")
+            : NULL;
+        __atomic_store_n(&pRtlNtStatusToDosError, fnErr, __ATOMIC_RELEASE);
+        __atomic_store_n(&pNtSetInformationFile, fnSet, __ATOMIC_RELEASE);
+    }
+#else
+    static PVOID volatile pNtSetInformationFile = NULL;
+    static PVOID volatile pRtlNtStatusToDosError = NULL;
+    PFN_NtSetInformationFile fnSet = (PFN_NtSetInformationFile)pNtSetInformationFile;
+    PFN_RtlNtStatusToDosError fnErr = (PFN_RtlNtStatusToDosError)pRtlNtStatusToDosError;
+
+    if (fnSet == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PVOID resolvedSet = hNtdll ? (PVOID)GetProcAddress(hNtdll, "NtSetInformationFile") : NULL;
+        PVOID resolvedErr = hNtdll ? (PVOID)GetProcAddress(hNtdll, "RtlNtStatusToDosError") : NULL;
+        InterlockedExchangePointer(&pRtlNtStatusToDosError, resolvedErr);
+        InterlockedExchangePointer(&pNtSetInformationFile, resolvedSet);
+        fnSet = (PFN_NtSetInformationFile)resolvedSet;
+        fnErr = (PFN_RtlNtStatusToDosError)resolvedErr;
+    }
+#endif
+
+    COMPAT_SFIBH_IO_STATUS_BLOCK iosb;
+    LARGE_INTEGER newEof;
+    LONG status;
+
+    if (hFile == NULL || hFile == INVALID_HANDLE_VALUE || lpFileInformation == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if (FileInformationClass != FileEndOfFileInfo) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+
+    if (dwBufferSize < (DWORD)sizeof(FILE_END_OF_FILE_INFO)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    newEof = ((const FILE_END_OF_FILE_INFO*)lpFileInformation)->EndOfFile;
+    if (newEof.QuadPart < 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if (fnSet == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+
+    iosb.Status = 0;
+    iosb.Information = 0;
+    status = fnSet(hFile, &iosb, &newEof, (ULONG)sizeof(newEof), 20UL);
+    if (status == 0x00000103L) {
+        WaitForSingleObject(hFile, INFINITE);
+        status = iosb.Status;
+    }
+
+    if (status >= 0) {
+        return TRUE;
+    }
+
+    SetLastError(fnErr != NULL ? fnErr(status) : ERROR_GEN_FAILURE);
+    return FALSE;
+}
+
+static __inline BOOL WINAPI
+CompatSetFileInformationByHandle(
+    HANDLE hFile,
+    FILE_INFO_BY_HANDLE_CLASS FileInformationClass,
+    LPVOID lpFileInformation,
+    DWORD dwBufferSize)
+{
+    typedef BOOL (WINAPI *PFN_SetFileInformationByHandle)(
+        HANDLE, FILE_INFO_BY_HANDLE_CLASS, LPVOID, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_SetFileInformationByHandle pSetFileInformationByHandle = NULL;
+    PFN_SetFileInformationByHandle fn =
+        __atomic_load_n(&pSetFileInformationByHandle, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_SetFileInformationByHandle resolved = hKernel32
+            ? (PFN_SetFileInformationByHandle)(void (*)(void))GetProcAddress(
+                  hKernel32, "SetFileInformationByHandle")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatSetFileInformationByHandle_Fallback;
+        }
+
+        __atomic_store_n(&pSetFileInformationByHandle, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pSetFileInformationByHandle = NULL;
+    PFN_SetFileInformationByHandle fn =
+        (PFN_SetFileInformationByHandle)pSetFileInformationByHandle;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "SetFileInformationByHandle")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatSetFileInformationByHandle_Fallback;
+        }
+
+        InterlockedExchangePointer(&pSetFileInformationByHandle, resolved);
+        fn = (PFN_SetFileInformationByHandle)resolved;
+    }
+#endif
+
+    return fn(hFile, FileInformationClass, lpFileInformation, dwBufferSize);
+}
+// end SetFileInformationByHandle
+
+// ReOpenFile
+static __inline HANDLE WINAPI
+CompatReOpenFile_Fallback(
+    HANDLE hOriginalFile,
+    DWORD  dwDesiredAccess,
+    DWORD  dwShareMode,
+    DWORD  dwFlagsAndAttributes)
+{
+    typedef struct _COMPAT_ROF_UNICODE_STRING {
+        USHORT Length;
+        USHORT MaximumLength;
+        PWSTR  Buffer;
+    } COMPAT_ROF_UNICODE_STRING;
+    typedef struct _COMPAT_ROF_OBJECT_ATTRIBUTES {
+        ULONG Length;
+        HANDLE RootDirectory;
+        COMPAT_ROF_UNICODE_STRING* ObjectName;
+        ULONG Attributes;
+        PVOID SecurityDescriptor;
+        PVOID SecurityQualityOfService;
+    } COMPAT_ROF_OBJECT_ATTRIBUTES;
+    typedef struct _COMPAT_ROF_IO_STATUS_BLOCK {
+        LONG Status;
+        ULONG_PTR Information;
+    } COMPAT_ROF_IO_STATUS_BLOCK;
+    typedef LONG (NTAPI *PFN_NtCreateFile)(
+        PHANDLE, ACCESS_MASK, COMPAT_ROF_OBJECT_ATTRIBUTES*,
+        COMPAT_ROF_IO_STATUS_BLOCK*, PLARGE_INTEGER, ULONG,
+        ULONG, ULONG, ULONG, PVOID, ULONG);
+    typedef ULONG (WINAPI *PFN_RtlNtStatusToDosError)(LONG);
+
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_NtCreateFile pNtCreateFile = NULL;
+    static PFN_RtlNtStatusToDosError pRtlNtStatusToDosError = NULL;
+    PFN_NtCreateFile fnCreate = __atomic_load_n(&pNtCreateFile, __ATOMIC_ACQUIRE);
+    PFN_RtlNtStatusToDosError fnErr = __atomic_load_n(&pRtlNtStatusToDosError, __ATOMIC_ACQUIRE);
+
+    if (fnCreate == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        fnCreate = hNtdll
+            ? (PFN_NtCreateFile)(void (*)(void))GetProcAddress(hNtdll, "NtCreateFile")
+            : NULL;
+        fnErr = hNtdll
+            ? (PFN_RtlNtStatusToDosError)(void (*)(void))GetProcAddress(hNtdll, "RtlNtStatusToDosError")
+            : NULL;
+        __atomic_store_n(&pRtlNtStatusToDosError, fnErr, __ATOMIC_RELEASE);
+        __atomic_store_n(&pNtCreateFile, fnCreate, __ATOMIC_RELEASE);
+    }
+#else
+    static PVOID volatile pNtCreateFile = NULL;
+    static PVOID volatile pRtlNtStatusToDosError = NULL;
+    PFN_NtCreateFile fnCreate = (PFN_NtCreateFile)pNtCreateFile;
+    PFN_RtlNtStatusToDosError fnErr = (PFN_RtlNtStatusToDosError)pRtlNtStatusToDosError;
+
+    if (fnCreate == NULL) {
+        HMODULE hNtdll = GetModuleHandleW(L"ntdll.dll");
+        PVOID resolvedCreate = hNtdll ? (PVOID)GetProcAddress(hNtdll, "NtCreateFile") : NULL;
+        PVOID resolvedErr = hNtdll ? (PVOID)GetProcAddress(hNtdll, "RtlNtStatusToDosError") : NULL;
+        InterlockedExchangePointer(&pRtlNtStatusToDosError, resolvedErr);
+        InterlockedExchangePointer(&pNtCreateFile, resolvedCreate);
+        fnCreate = (PFN_NtCreateFile)resolvedCreate;
+        fnErr = (PFN_RtlNtStatusToDosError)resolvedErr;
+    }
+#endif
+
+    COMPAT_ROF_UNICODE_STRING emptyName;
+    COMPAT_ROF_OBJECT_ATTRIBUTES oa;
+    COMPAT_ROF_IO_STATUS_BLOCK iosb;
+    ACCESS_MASK desiredAccess;
+    ULONG createOptions = 0;
+    HANDLE newHandle = INVALID_HANDLE_VALUE;
+    LONG status;
+
+    if (hOriginalFile == NULL || hOriginalFile == INVALID_HANDLE_VALUE) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    if (fnCreate == NULL) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    desiredAccess = dwDesiredAccess | FILE_READ_ATTRIBUTES;
+    if ((dwFlagsAndAttributes & FILE_FLAG_OVERLAPPED) == 0) {
+        desiredAccess |= SYNCHRONIZE;
+        createOptions |= 0x00000020UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_WRITE_THROUGH) != 0) {
+        createOptions |= 0x00000002UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_SEQUENTIAL_SCAN) != 0) {
+        createOptions |= 0x00000004UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_NO_BUFFERING) != 0) {
+        createOptions |= 0x00000008UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_RANDOM_ACCESS) != 0) {
+        createOptions |= 0x00000800UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_DELETE_ON_CLOSE) != 0) {
+        createOptions |= 0x00001000UL;
+        desiredAccess |= DELETE;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_BACKUP_SEMANTICS) != 0) {
+        createOptions |= 0x00004000UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_OPEN_REPARSE_POINT) != 0) {
+        createOptions |= 0x00200000UL;
+    }
+    if ((dwFlagsAndAttributes & FILE_FLAG_OPEN_NO_RECALL) != 0) {
+        createOptions |= 0x00400000UL;
+    }
+
+    emptyName.Length = 0;
+    emptyName.MaximumLength = 0;
+    emptyName.Buffer = (PWSTR)L"";
+
+    oa.Length = (ULONG)sizeof(oa);
+    oa.RootDirectory = hOriginalFile;
+    oa.ObjectName = &emptyName;
+    oa.Attributes = 0x00000040UL;
+    oa.SecurityDescriptor = NULL;
+    oa.SecurityQualityOfService = NULL;
+
+    iosb.Status = 0;
+    iosb.Information = 0;
+
+    status = fnCreate(&newHandle,
+                      desiredAccess,
+                      &oa,
+                      &iosb,
+                      NULL,
+                      0,
+                      dwShareMode,
+                      1UL,
+                      createOptions,
+                      NULL,
+                      0);
+    if (status < 0) {
+        SetLastError(fnErr != NULL ? fnErr(status) : ERROR_GEN_FAILURE);
+        return INVALID_HANDLE_VALUE;
+    }
+
+    return newHandle;
+}
+
+static __inline HANDLE WINAPI
+CompatReOpenFile(
+    HANDLE hOriginalFile,
+    DWORD  dwDesiredAccess,
+    DWORD  dwShareMode,
+    DWORD  dwFlagsAndAttributes)
+{
+    typedef HANDLE (WINAPI *PFN_ReOpenFile)(HANDLE, DWORD, DWORD, DWORD);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_ReOpenFile pReOpenFile = NULL;
+    PFN_ReOpenFile fn = __atomic_load_n(&pReOpenFile, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_ReOpenFile resolved = hKernel32
+            ? (PFN_ReOpenFile)(void (*)(void))GetProcAddress(hKernel32, "ReOpenFile")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatReOpenFile_Fallback;
+        }
+
+        __atomic_store_n(&pReOpenFile, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pReOpenFile = NULL;
+    PFN_ReOpenFile fn = (PFN_ReOpenFile)pReOpenFile;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "ReOpenFile")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatReOpenFile_Fallback;
+        }
+
+        InterlockedExchangePointer(&pReOpenFile, resolved);
+        fn = (PFN_ReOpenFile)resolved;
+    }
+#endif
+
+    return fn(hOriginalFile, dwDesiredAccess, dwShareMode, dwFlagsAndAttributes);
+}
+// end ReOpenFile
+
 /**************************************************************
  * FileDispatcherImpl.c
  */
@@ -368,7 +711,7 @@ Java_sun_nio_ch_FileDispatcherImpl_truncate0(JNIEnv *env, jobject this,
     FILE_END_OF_FILE_INFO eofInfo;
 
     eofInfo.EndOfFile.QuadPart = size;
-    result = SetFileInformationByHandle(h,
+    result = CompatSetFileInformationByHandle(h,
                                         FileEndOfFileInfo,
                                         &eofInfo,
                                         sizeof(eofInfo));
@@ -731,7 +1074,7 @@ Java_sun_nio_ch_FileDispatcherImpl_setDirect0(JNIEnv *env, jclass this,
 
     HANDLE orig = (HANDLE)(handleval(env, fdObj));
 
-    HANDLE modify = ReOpenFile(orig, 0, 0,
+    HANDLE modify = CompatReOpenFile(orig, 0, 0,
             FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH);
 
     if (modify != INVALID_HANDLE_VALUE) {

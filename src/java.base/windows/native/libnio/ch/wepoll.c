@@ -193,6 +193,821 @@ typedef NTSTATUS* PNTSTATUS;
 #define STATUS_NOT_FOUND ((NTSTATUS) 0xC0000225L)
 #endif
 
+// GetTickCount64 
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64_Fallback(void)
+{
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    typedef struct {
+        ULONG LowPart;
+        LONG High1Time;
+        LONG High2Time;
+    } COMPAT_KSYSTEM_TIME;
+
+    const volatile COMPAT_KSYSTEM_TIME *interruptTime =
+        (const volatile COMPAT_KSYSTEM_TIME *)(ULONG_PTR)0x7FFE0008;
+    LONG high1, high2;
+    ULONG low;
+
+    do {
+        high1 = interruptTime->High1Time;
+        low   = interruptTime->LowPart;
+        high2 = interruptTime->High2Time;
+    } while (high1 != high2);
+
+    return ((((ULONGLONG)(ULONG)high1) << 32) | (ULONGLONG)low) / 10000ULL;
+#else
+    return (ULONGLONG)GetTickCount();
+#endif
+}
+
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64(void)
+{
+    typedef ULONGLONG (WINAPI *PFN_GetTickCount64)(VOID);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetTickCount64 pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = __atomic_load_n(&pGetTickCount64, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetTickCount64 resolved = hKernel32
+            ? (PFN_GetTickCount64)(void (*)(void))GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetTickCount64_Fallback;
+        }
+
+        __atomic_store_n(&pGetTickCount64, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = (PFN_GetTickCount64)pGetTickCount64;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetTickCount64_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetTickCount64, resolved);
+        fn = (PFN_GetTickCount64)resolved;
+    }
+#endif
+
+    return fn();
+}
+// end GetTickCount64
+
+// InitOnceExecuteOnce
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#ifndef COMPAT_INIT_ONCE_DEFINED
+#define COMPAT_INIT_ONCE_DEFINED
+typedef union _RTL_RUN_ONCE {
+    PVOID Ptr;
+} RTL_RUN_ONCE, *PRTL_RUN_ONCE;
+typedef RTL_RUN_ONCE INIT_ONCE, *PINIT_ONCE, *LPINIT_ONCE;
+typedef BOOL (WINAPI *PINIT_ONCE_FN)(PINIT_ONCE InitOnce, PVOID Parameter, PVOID *Context);
+#ifndef INIT_ONCE_STATIC_INIT
+#define INIT_ONCE_STATIC_INIT {0}
+#endif
+#endif
+#endif
+
+static __inline ULONG_PTR
+CompatInitOnceLoadAcquire(PINIT_ONCE InitOnce)
+{
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    return (ULONG_PTR)__atomic_load_n(&InitOnce->Ptr, __ATOMIC_ACQUIRE);
+#else
+    return (ULONG_PTR)(*(PVOID volatile *)&InitOnce->Ptr);
+#endif
+}
+
+static __inline BOOL WINAPI
+CompatInitOnceExecuteOnce_Fallback(
+    PINIT_ONCE InitOnce,
+    PINIT_ONCE_FN InitFn,
+    PVOID Parameter,
+    LPVOID *Context)
+{
+    unsigned int spins = 0;
+
+    if (InitOnce == NULL || InitFn == NULL) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    for (;;) {
+        ULONG_PTR val = CompatInitOnceLoadAcquire(InitOnce);
+
+        switch (val & (ULONG_PTR)3) {
+        case 2:
+            if (Context != NULL) {
+                *Context = (PVOID)(val & ~(ULONG_PTR)3);
+            }
+            return TRUE;
+
+        case 0:
+            if (val != 0) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (InterlockedCompareExchangePointer(
+                    &InitOnce->Ptr, (PVOID)(ULONG_PTR)1, NULL) == NULL) {
+                PVOID ctx = NULL;
+                BOOL ok = InitFn(InitOnce, Parameter, &ctx);
+
+                if (ok) {
+                    if (((ULONG_PTR)ctx & (ULONG_PTR)3) != 0) {
+                        InterlockedExchangePointer(&InitOnce->Ptr, NULL);
+                        SetLastError(ERROR_INVALID_PARAMETER);
+                        return FALSE;
+                    }
+                    InterlockedExchangePointer(
+                        &InitOnce->Ptr, (PVOID)((ULONG_PTR)ctx | (ULONG_PTR)2));
+                    if (Context != NULL) {
+                        *Context = ctx;
+                    }
+                    return TRUE;
+                } else {
+                    DWORD err = GetLastError();
+                    InterlockedExchangePointer(&InitOnce->Ptr, NULL);
+                    SetLastError(err != ERROR_SUCCESS ? err : ERROR_GEN_FAILURE);
+                    return FALSE;
+                }
+            }
+            break;
+
+        case 1:
+            if (val != 1) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (spins < 32) {
+                spins++;
+                YieldProcessor();
+            } else if (!SwitchToThread()) {
+                Sleep(1);
+            }
+            break;
+
+        default:
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+}
+
+static __inline BOOL WINAPI
+CompatInitOnceExecuteOnce(
+    PINIT_ONCE InitOnce,
+    PINIT_ONCE_FN InitFn,
+    PVOID Parameter,
+    LPVOID *Context)
+{
+    typedef BOOL (WINAPI *PFN_InitOnceExecuteOnce)(
+        PINIT_ONCE, PINIT_ONCE_FN, PVOID, LPVOID *);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_InitOnceExecuteOnce pInitOnceExecuteOnce = NULL;
+    PFN_InitOnceExecuteOnce fn =
+        __atomic_load_n(&pInitOnceExecuteOnce, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_InitOnceExecuteOnce resolved = hKernel32
+            ? (PFN_InitOnceExecuteOnce)(void (*)(void))GetProcAddress(
+                  hKernel32, "InitOnceExecuteOnce")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatInitOnceExecuteOnce_Fallback;
+        }
+
+        __atomic_store_n(&pInitOnceExecuteOnce, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pInitOnceExecuteOnce = NULL;
+    PFN_InitOnceExecuteOnce fn =
+        (PFN_InitOnceExecuteOnce)pInitOnceExecuteOnce;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "InitOnceExecuteOnce")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatInitOnceExecuteOnce_Fallback;
+        }
+
+        InterlockedExchangePointer(&pInitOnceExecuteOnce, resolved);
+        fn = (PFN_InitOnceExecuteOnce)resolved;
+    }
+#endif
+
+    return fn(InitOnce, InitFn, Parameter, Context);
+}
+// end InitOnceExecuteOnce
+
+// GetQueuedCompletionStatusEx
+static __inline BOOL WINAPI
+CompatGetQueuedCompletionStatusEx_Fallback(
+    HANDLE CompletionPort,
+    LPOVERLAPPED_ENTRY lpCompletionPortEntries,
+    ULONG ulCount,
+    PULONG ulNumEntriesRemoved,
+    DWORD dwMilliseconds,
+    BOOL fAlertable)
+{
+    DWORD saved_le;
+    DWORD bytes = 0;
+    ULONG_PTR key = 0;
+    LPOVERLAPPED pov = NULL;
+    BOOL ok;
+    ULONG i;
+
+    (void)fAlertable;
+
+    if (lpCompletionPortEntries == NULL || ulNumEntriesRemoved == NULL || ulCount == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    saved_le = GetLastError();
+    *ulNumEntriesRemoved = 0;
+
+    ok = GetQueuedCompletionStatus(CompletionPort,
+                                   &bytes,
+                                   &key,
+                                   &pov,
+                                   dwMilliseconds);
+
+    if (!ok && pov == NULL) {
+        return FALSE;
+    }
+
+    lpCompletionPortEntries[0].lpCompletionKey = key;
+    lpCompletionPortEntries[0].lpOverlapped = pov;
+    lpCompletionPortEntries[0].Internal = (pov != NULL) ? (ULONG_PTR)pov->Internal : 0;
+    lpCompletionPortEntries[0].dwNumberOfBytesTransferred = bytes;
+
+    *ulNumEntriesRemoved = 1;
+
+    for (i = 1; i < ulCount; i++) {
+        bytes = 0;
+        key = 0;
+        pov = NULL;
+
+        ok = GetQueuedCompletionStatus(CompletionPort,
+                                       &bytes,
+                                       &key,
+                                       &pov,
+                                       0);
+
+        if (!ok && pov == NULL) {
+            break;
+        }
+
+        lpCompletionPortEntries[i].lpCompletionKey = key;
+        lpCompletionPortEntries[i].lpOverlapped = pov;
+        lpCompletionPortEntries[i].Internal = (pov != NULL) ? (ULONG_PTR)pov->Internal : 0;
+        lpCompletionPortEntries[i].dwNumberOfBytesTransferred = bytes;
+
+        (*ulNumEntriesRemoved)++;
+    }
+
+    SetLastError(saved_le);
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatGetQueuedCompletionStatusEx(
+    HANDLE CompletionPort,
+    LPOVERLAPPED_ENTRY lpCompletionPortEntries,
+    ULONG ulCount,
+    PULONG ulNumEntriesRemoved,
+    DWORD dwMilliseconds,
+    BOOL fAlertable)
+{
+    typedef BOOL (WINAPI *PFN_GetQueuedCompletionStatusEx)(
+        HANDLE, LPOVERLAPPED_ENTRY, ULONG, PULONG, DWORD, BOOL);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetQueuedCompletionStatusEx pGetQueuedCompletionStatusEx = NULL;
+    PFN_GetQueuedCompletionStatusEx fn =
+        __atomic_load_n(&pGetQueuedCompletionStatusEx, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetQueuedCompletionStatusEx resolved = hKernel32
+            ? (PFN_GetQueuedCompletionStatusEx)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetQueuedCompletionStatusEx")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetQueuedCompletionStatusEx_Fallback;
+        }
+
+        __atomic_store_n(&pGetQueuedCompletionStatusEx, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetQueuedCompletionStatusEx = NULL;
+    PFN_GetQueuedCompletionStatusEx fn =
+        (PFN_GetQueuedCompletionStatusEx)pGetQueuedCompletionStatusEx;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetQueuedCompletionStatusEx")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetQueuedCompletionStatusEx_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetQueuedCompletionStatusEx, resolved);
+        fn = (PFN_GetQueuedCompletionStatusEx)resolved;
+    }
+#endif
+
+    return fn(CompletionPort,
+              lpCompletionPortEntries,
+              ulCount,
+              ulNumEntriesRemoved,
+              dwMilliseconds,
+              fAlertable);
+}
+// end GetQueuedCompletionStatusEx
+
+// SRW Lock API stuff
+#if !defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0600)
+#ifndef COMPAT_SRWLOCK_DEFINED
+#define COMPAT_SRWLOCK_DEFINED
+typedef struct _RTL_SRWLOCK {
+    PVOID Ptr;
+} RTL_SRWLOCK, *PRTL_SRWLOCK;
+typedef RTL_SRWLOCK SRWLOCK, *PSRWLOCK;
+#ifndef SRWLOCK_INIT
+#define SRWLOCK_INIT {0}
+#endif
+#endif
+#endif
+
+#define COMPAT_SRW_EXCLUSIVE_BIT ((ULONG_PTR)0x00000001u)
+#define COMPAT_SRW_WAITER_ONE    ((ULONG_PTR)0x00000002u)
+#define COMPAT_SRW_WAITER_MASK   ((ULONG_PTR)0x0000FFFEu)
+#define COMPAT_SRW_READER_ONE    ((ULONG_PTR)0x00010000u)
+#define COMPAT_SRW_READER_MASK   ((ULONG_PTR)0xFFFF0000u)
+
+static __inline FARPROC
+CompatSrwGetNativeProc(LPCSTR name)
+{
+    HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+    if (hKernel32 == NULL) {
+        return NULL;
+    }
+    if (GetProcAddress(hKernel32, "InitializeSRWLock") == NULL ||
+        GetProcAddress(hKernel32, "AcquireSRWLockExclusive") == NULL ||
+        GetProcAddress(hKernel32, "ReleaseSRWLockExclusive") == NULL ||
+        GetProcAddress(hKernel32, "AcquireSRWLockShared") == NULL ||
+        GetProcAddress(hKernel32, "ReleaseSRWLockShared") == NULL) {
+        return NULL;
+    }
+    return GetProcAddress(hKernel32, name);
+}
+
+static __inline ULONG_PTR
+CompatSrwLoadAcquire(PSRWLOCK SRWLock)
+{
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    return (ULONG_PTR)__atomic_load_n(&SRWLock->Ptr, __ATOMIC_ACQUIRE);
+#else
+    return (ULONG_PTR)(*(PVOID volatile *)&SRWLock->Ptr);
+#endif
+}
+
+static __inline void
+CompatSrwBackoff(unsigned int *spins)
+{
+    if (*spins < 32) {
+        (*spins)++;
+        YieldProcessor();
+    } else if (*spins < 64) {
+        (*spins)++;
+        if (!SwitchToThread()) {
+            Sleep(1);
+        }
+    } else {
+        Sleep(1);
+    }
+}
+
+// InitializeSRWLock
+static __inline VOID WINAPI
+CompatInitializeSRWLock_Fallback(PSRWLOCK SRWLock)
+{
+    if (SRWLock != NULL) {
+        SRWLock->Ptr = NULL;
+    }
+}
+
+static __inline VOID WINAPI
+CompatInitializeSRWLock(PSRWLOCK SRWLock)
+{
+    typedef VOID (WINAPI *PFN_InitializeSRWLock)(PSRWLOCK);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_InitializeSRWLock pInitializeSRWLock = NULL;
+    PFN_InitializeSRWLock fn =
+        __atomic_load_n(&pInitializeSRWLock, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        PFN_InitializeSRWLock resolved =
+            (PFN_InitializeSRWLock)(void (*)(void))CompatSrwGetNativeProc("InitializeSRWLock");
+
+        if (resolved == NULL) {
+            resolved = CompatInitializeSRWLock_Fallback;
+        }
+
+        __atomic_store_n(&pInitializeSRWLock, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pInitializeSRWLock = NULL;
+    PFN_InitializeSRWLock fn =
+        (PFN_InitializeSRWLock)pInitializeSRWLock;
+
+    if (fn == NULL) {
+        PVOID resolved = (PVOID)CompatSrwGetNativeProc("InitializeSRWLock");
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatInitializeSRWLock_Fallback;
+        }
+
+        InterlockedExchangePointer(&pInitializeSRWLock, resolved);
+        fn = (PFN_InitializeSRWLock)resolved;
+    }
+#endif
+
+    fn(SRWLock);
+}
+// end InitializeSRWLock
+
+// AcquireSRWLockExclusive
+static __inline VOID WINAPI
+CompatAcquireSRWLockExclusive_Fallback(PSRWLOCK SRWLock)
+{
+    int registered = 0;
+    unsigned int spins = 0;
+
+    if (SRWLock == NULL) {
+        return;
+    }
+
+    if (InterlockedCompareExchangePointer(
+            &SRWLock->Ptr, (PVOID)COMPAT_SRW_EXCLUSIVE_BIT, NULL) == NULL) {
+        return;
+    }
+
+    for (;;) {
+        ULONG_PTR cur = CompatSrwLoadAcquire(SRWLock);
+
+        if ((cur & (COMPAT_SRW_EXCLUSIVE_BIT | COMPAT_SRW_READER_MASK)) == 0) {
+            ULONG_PTR next = (registered ? (cur - COMPAT_SRW_WAITER_ONE) : cur) |
+                             COMPAT_SRW_EXCLUSIVE_BIT;
+            if ((ULONG_PTR)InterlockedCompareExchangePointer(
+                    &SRWLock->Ptr, (PVOID)next, (PVOID)cur) == cur) {
+                return;
+            }
+            continue;
+        }
+
+        if (!registered && (cur & COMPAT_SRW_WAITER_MASK) != COMPAT_SRW_WAITER_MASK) {
+            if ((ULONG_PTR)InterlockedCompareExchangePointer(
+                    &SRWLock->Ptr, (PVOID)(cur + COMPAT_SRW_WAITER_ONE), (PVOID)cur) == cur) {
+                registered = 1;
+            }
+            continue;
+        }
+
+        CompatSrwBackoff(&spins);
+    }
+}
+
+static __inline VOID WINAPI
+CompatAcquireSRWLockExclusive(PSRWLOCK SRWLock)
+{
+    typedef VOID (WINAPI *PFN_AcquireSRWLockExclusive)(PSRWLOCK);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_AcquireSRWLockExclusive pAcquireSRWLockExclusive = NULL;
+    PFN_AcquireSRWLockExclusive fn =
+        __atomic_load_n(&pAcquireSRWLockExclusive, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        PFN_AcquireSRWLockExclusive resolved =
+            (PFN_AcquireSRWLockExclusive)(void (*)(void))CompatSrwGetNativeProc("AcquireSRWLockExclusive");
+
+        if (resolved == NULL) {
+            resolved = CompatAcquireSRWLockExclusive_Fallback;
+        }
+
+        __atomic_store_n(&pAcquireSRWLockExclusive, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pAcquireSRWLockExclusive = NULL;
+    PFN_AcquireSRWLockExclusive fn =
+        (PFN_AcquireSRWLockExclusive)pAcquireSRWLockExclusive;
+
+    if (fn == NULL) {
+        PVOID resolved = (PVOID)CompatSrwGetNativeProc("AcquireSRWLockExclusive");
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatAcquireSRWLockExclusive_Fallback;
+        }
+
+        InterlockedExchangePointer(&pAcquireSRWLockExclusive, resolved);
+        fn = (PFN_AcquireSRWLockExclusive)resolved;
+    }
+#endif
+
+    fn(SRWLock);
+}
+// end AcquireSRWLockExclusive
+
+// ReleaseSRWLockExclusive
+static __inline VOID WINAPI
+CompatReleaseSRWLockExclusive_Fallback(PSRWLOCK SRWLock)
+{
+    if (SRWLock == NULL) {
+        return;
+    }
+
+    for (;;) {
+        ULONG_PTR cur = CompatSrwLoadAcquire(SRWLock);
+        if ((cur & COMPAT_SRW_EXCLUSIVE_BIT) == 0) {
+            return;
+        }
+        if ((ULONG_PTR)InterlockedCompareExchangePointer(
+                &SRWLock->Ptr, (PVOID)(cur & ~COMPAT_SRW_EXCLUSIVE_BIT), (PVOID)cur) == cur) {
+            return;
+        }
+    }
+}
+
+static __inline VOID WINAPI
+CompatReleaseSRWLockExclusive(PSRWLOCK SRWLock)
+{
+    typedef VOID (WINAPI *PFN_ReleaseSRWLockExclusive)(PSRWLOCK);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_ReleaseSRWLockExclusive pReleaseSRWLockExclusive = NULL;
+    PFN_ReleaseSRWLockExclusive fn =
+        __atomic_load_n(&pReleaseSRWLockExclusive, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        PFN_ReleaseSRWLockExclusive resolved =
+            (PFN_ReleaseSRWLockExclusive)(void (*)(void))CompatSrwGetNativeProc("ReleaseSRWLockExclusive");
+
+        if (resolved == NULL) {
+            resolved = CompatReleaseSRWLockExclusive_Fallback;
+        }
+
+        __atomic_store_n(&pReleaseSRWLockExclusive, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pReleaseSRWLockExclusive = NULL;
+    PFN_ReleaseSRWLockExclusive fn =
+        (PFN_ReleaseSRWLockExclusive)pReleaseSRWLockExclusive;
+
+    if (fn == NULL) {
+        PVOID resolved = (PVOID)CompatSrwGetNativeProc("ReleaseSRWLockExclusive");
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatReleaseSRWLockExclusive_Fallback;
+        }
+
+        InterlockedExchangePointer(&pReleaseSRWLockExclusive, resolved);
+        fn = (PFN_ReleaseSRWLockExclusive)resolved;
+    }
+#endif
+
+    fn(SRWLock);
+}
+// end ReleaseSRWLockExclusive
+
+// AcquireSRWLockShared
+static __inline VOID WINAPI
+CompatAcquireSRWLockShared_Fallback(PSRWLOCK SRWLock)
+{
+    unsigned int spins = 0;
+
+    if (SRWLock == NULL) {
+        return;
+    }
+
+    for (;;) {
+        ULONG_PTR cur = CompatSrwLoadAcquire(SRWLock);
+
+        if ((cur & (COMPAT_SRW_EXCLUSIVE_BIT | COMPAT_SRW_WAITER_MASK)) == 0 &&
+            (cur & COMPAT_SRW_READER_MASK) != COMPAT_SRW_READER_MASK) {
+            if ((ULONG_PTR)InterlockedCompareExchangePointer(
+                    &SRWLock->Ptr, (PVOID)(cur + COMPAT_SRW_READER_ONE), (PVOID)cur) == cur) {
+                return;
+            }
+            continue;
+        }
+
+        CompatSrwBackoff(&spins);
+    }
+}
+
+static __inline VOID WINAPI
+CompatAcquireSRWLockShared(PSRWLOCK SRWLock)
+{
+    typedef VOID (WINAPI *PFN_AcquireSRWLockShared)(PSRWLOCK);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_AcquireSRWLockShared pAcquireSRWLockShared = NULL;
+    PFN_AcquireSRWLockShared fn =
+        __atomic_load_n(&pAcquireSRWLockShared, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        PFN_AcquireSRWLockShared resolved =
+            (PFN_AcquireSRWLockShared)(void (*)(void))CompatSrwGetNativeProc("AcquireSRWLockShared");
+
+        if (resolved == NULL) {
+            resolved = CompatAcquireSRWLockShared_Fallback;
+        }
+
+        __atomic_store_n(&pAcquireSRWLockShared, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pAcquireSRWLockShared = NULL;
+    PFN_AcquireSRWLockShared fn =
+        (PFN_AcquireSRWLockShared)pAcquireSRWLockShared;
+
+    if (fn == NULL) {
+        PVOID resolved = (PVOID)CompatSrwGetNativeProc("AcquireSRWLockShared");
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatAcquireSRWLockShared_Fallback;
+        }
+
+        InterlockedExchangePointer(&pAcquireSRWLockShared, resolved);
+        fn = (PFN_AcquireSRWLockShared)resolved;
+    }
+#endif
+
+    fn(SRWLock);
+}
+// end AcquireSRWLockShared
+
+// ReleaseSRWLockShared
+static __inline VOID WINAPI
+CompatReleaseSRWLockShared_Fallback(PSRWLOCK SRWLock)
+{
+    if (SRWLock == NULL) {
+        return;
+    }
+
+    for (;;) {
+        ULONG_PTR cur = CompatSrwLoadAcquire(SRWLock);
+        if ((cur & COMPAT_SRW_READER_MASK) == 0) {
+            return;
+        }
+        if ((ULONG_PTR)InterlockedCompareExchangePointer(
+                &SRWLock->Ptr, (PVOID)(cur - COMPAT_SRW_READER_ONE), (PVOID)cur) == cur) {
+            return;
+        }
+    }
+}
+
+static __inline VOID WINAPI
+CompatReleaseSRWLockShared(PSRWLOCK SRWLock)
+{
+    typedef VOID (WINAPI *PFN_ReleaseSRWLockShared)(PSRWLOCK);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_ReleaseSRWLockShared pReleaseSRWLockShared = NULL;
+    PFN_ReleaseSRWLockShared fn =
+        __atomic_load_n(&pReleaseSRWLockShared, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        PFN_ReleaseSRWLockShared resolved =
+            (PFN_ReleaseSRWLockShared)(void (*)(void))CompatSrwGetNativeProc("ReleaseSRWLockShared");
+
+        if (resolved == NULL) {
+            resolved = CompatReleaseSRWLockShared_Fallback;
+        }
+
+        __atomic_store_n(&pReleaseSRWLockShared, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pReleaseSRWLockShared = NULL;
+    PFN_ReleaseSRWLockShared fn =
+        (PFN_ReleaseSRWLockShared)pReleaseSRWLockShared;
+
+    if (fn == NULL) {
+        PVOID resolved = (PVOID)CompatSrwGetNativeProc("ReleaseSRWLockShared");
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatReleaseSRWLockShared_Fallback;
+        }
+
+        InterlockedExchangePointer(&pReleaseSRWLockShared, resolved);
+        fn = (PFN_ReleaseSRWLockShared)resolved;
+    }
+#endif
+
+    fn(SRWLock);
+}
+// end ReleaseSRWLockShared
+// end SRW Lock API stuff
+
+// SetFileCompletionNotificationModes
+#ifndef FILE_SKIP_COMPLETION_PORT_ON_SUCCESS
+#define FILE_SKIP_COMPLETION_PORT_ON_SUCCESS 0x1
+#endif
+#ifndef FILE_SKIP_SET_EVENT_ON_HANDLE
+#define FILE_SKIP_SET_EVENT_ON_HANDLE 0x2
+#endif
+
+static __inline BOOL WINAPI
+CompatSetFileCompletionNotificationModes_Fallback(HANDLE FileHandle, UCHAR Flags)
+{
+    if (FileHandle == NULL || FileHandle == INVALID_HANDLE_VALUE) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+
+    if ((Flags & ~(FILE_SKIP_COMPLETION_PORT_ON_SUCCESS | FILE_SKIP_SET_EVENT_ON_HANDLE)) != 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    if ((Flags & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+static __inline BOOL WINAPI
+CompatSetFileCompletionNotificationModes(HANDLE FileHandle, UCHAR Flags)
+{
+    typedef BOOL (WINAPI *PFN_SetFileCompletionNotificationModes)(HANDLE, UCHAR);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_SetFileCompletionNotificationModes pSetFileCompletionNotificationModes = NULL;
+    PFN_SetFileCompletionNotificationModes fn =
+        __atomic_load_n(&pSetFileCompletionNotificationModes, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_SetFileCompletionNotificationModes resolved = hKernel32
+            ? (PFN_SetFileCompletionNotificationModes)(void (*)(void))GetProcAddress(
+                  hKernel32, "SetFileCompletionNotificationModes")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatSetFileCompletionNotificationModes_Fallback;
+        }
+
+        __atomic_store_n(&pSetFileCompletionNotificationModes, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pSetFileCompletionNotificationModes = NULL;
+    PFN_SetFileCompletionNotificationModes fn =
+        (PFN_SetFileCompletionNotificationModes)pSetFileCompletionNotificationModes;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "SetFileCompletionNotificationModes")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatSetFileCompletionNotificationModes_Fallback;
+        }
+
+        InterlockedExchangePointer(&pSetFileCompletionNotificationModes, resolved);
+        fn = (PFN_SetFileCompletionNotificationModes)resolved;
+    }
+#endif
+
+    return fn(FileHandle, Flags);
+}
+// end SetFileCompletionNotificationModes
+
 typedef struct _IO_STATUS_BLOCK {
   NTSTATUS Status;
   ULONG_PTR Information;
@@ -233,13 +1048,6 @@ typedef struct _OBJECT_ATTRIBUTES {
   (STANDARD_RIGHTS_REQUIRED | KEYEDEVENT_WAIT | KEYEDEVENT_WAKE)
 
 #define NT_NTDLL_IMPORT_LIST(X)           \
-  X(NTSTATUS,                             \
-    NTAPI,                                \
-    NtCancelIoFileEx,                     \
-    (HANDLE FileHandle,                   \
-     PIO_STATUS_BLOCK IoRequestToCancel,  \
-     PIO_STATUS_BLOCK IoStatusBlock))     \
-                                          \
   X(NTSTATUS,                             \
     NTAPI,                                \
     NtCreateFile,                         \
@@ -300,6 +1108,11 @@ typedef struct _OBJECT_ATTRIBUTES {
 NT_NTDLL_IMPORT_LIST(X)
 #undef X
 
+WEPOLL_INTERNAL_EXTERN NTSTATUS(NTAPI* NtCancelIoFileEx)(
+    HANDLE FileHandle,
+    PIO_STATUS_BLOCK IoRequestToCancel,
+    PIO_STATUS_BLOCK IoStatusBlock);
+
 #define AFD_POLL_RECEIVE           0x0001
 #define AFD_POLL_RECEIVE_EXPEDITED 0x0002
 #define AFD_POLL_SEND              0x0004
@@ -329,6 +1142,7 @@ WEPOLL_INTERNAL int afd_poll(HANDLE afd_device_handle,
                              AFD_POLL_INFO* poll_info,
                              IO_STATUS_BLOCK* io_status_block);
 WEPOLL_INTERNAL int afd_cancel_poll(HANDLE afd_device_handle,
+                                    SOCKET base_socket,
                                     IO_STATUS_BLOCK* io_status_block);
 
 #define return_map_error(value) \
@@ -355,6 +1169,8 @@ static UNICODE_STRING afd__device_name =
 static OBJECT_ATTRIBUTES afd__device_attributes =
     RTL_CONSTANT_OBJECT_ATTRIBUTES(&afd__device_name, 0);
 
+static HANDLE afd__cancel_device_handle = NULL;
+
 int afd_create_device_handle(HANDLE iocp_handle,
                              HANDLE* afd_device_handle_out) {
   HANDLE afd_device_handle;
@@ -365,7 +1181,7 @@ int afd_create_device_handle(HANDLE iocp_handle,
    * get a handle that lets us talk to the AFD driver, but that doesn't have an
    * associated endpoint (so it's not a socket). */
   status = NtCreateFile(&afd_device_handle,
-                        SYNCHRONIZE,
+                        GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
                         &afd__device_attributes,
                         &iosb,
                         NULL,
@@ -381,7 +1197,7 @@ int afd_create_device_handle(HANDLE iocp_handle,
   if (CreateIoCompletionPort(afd_device_handle, iocp_handle, 0, 0) == NULL)
     goto error;
 
-  if (!SetFileCompletionNotificationModes(afd_device_handle,
+  if (!CompatSetFileCompletionNotificationModes(afd_device_handle,
                                           FILE_SKIP_SET_EVENT_ON_HANDLE))
     goto error;
 
@@ -422,6 +1238,7 @@ int afd_poll(HANDLE afd_device_handle,
 }
 
 int afd_cancel_poll(HANDLE afd_device_handle,
+                    SOCKET base_socket,
                     IO_STATUS_BLOCK* io_status_block) {
   NTSTATUS cancel_status;
   IO_STATUS_BLOCK cancel_iosb;
@@ -431,8 +1248,52 @@ int afd_cancel_poll(HANDLE afd_device_handle,
   if (io_status_block->Status != STATUS_PENDING)
     return 0;
 
-  cancel_status =
-      NtCancelIoFileEx(afd_device_handle, io_status_block, &cancel_iosb);
+  if (NtCancelIoFileEx != NULL) {
+    cancel_status =
+        NtCancelIoFileEx(afd_device_handle, io_status_block, &cancel_iosb);
+  } else {
+    AFD_POLL_INFO cancel_poll_info;
+    HANDLE cancel_event;
+
+    if (afd__cancel_device_handle == NULL)
+      return_set_error(-1, ERROR_INVALID_HANDLE);
+
+    cancel_event = CreateEventW(NULL, TRUE, FALSE, NULL);
+    if (cancel_event == NULL)
+      return_map_error(-1);
+
+    ZeroMemory(&cancel_poll_info, sizeof cancel_poll_info);
+    cancel_poll_info.Timeout.QuadPart = INT64_MAX;
+    cancel_poll_info.NumberOfHandles = 1;
+    cancel_poll_info.Exclusive = TRUE;
+    cancel_poll_info.Handles[0].Handle = (HANDLE) base_socket;
+    cancel_poll_info.Handles[0].Events = AFD_POLL_LOCAL_CLOSE;
+    cancel_poll_info.Handles[0].Status = 0;
+
+    cancel_iosb.Status = STATUS_PENDING;
+    cancel_iosb.Information = 0;
+    cancel_status = NtDeviceIoControlFile(afd__cancel_device_handle,
+                                          cancel_event,
+                                          NULL,
+                                          NULL,
+                                          &cancel_iosb,
+                                          IOCTL_AFD_POLL,
+                                          &cancel_poll_info,
+                                          sizeof cancel_poll_info,
+                                          &cancel_poll_info,
+                                          sizeof cancel_poll_info);
+    if (cancel_status == STATUS_PENDING) {
+      CancelIo(afd__cancel_device_handle);
+      WaitForSingleObject(cancel_event, INFINITE);
+      cancel_status = cancel_iosb.Status;
+    }
+
+    CloseHandle(cancel_event);
+
+    if (cancel_status == STATUS_CANCELLED ||
+        cancel_status == (NTSTATUS) STATUS_INVALID_HANDLE)
+      return 0;
+  }
 
   /* NtCancelIoFileEx() may return STATUS_NOT_FOUND if the operation completed
    * just before calling NtCancelIoFileEx(). This is not an error. */
@@ -887,7 +1748,7 @@ static BOOL CALLBACK init__once_callback(INIT_ONCE* once,
 
 int init(void) {
   if (!init__done &&
-      !InitOnceExecuteOnce(&init__once, init__once_callback, NULL, NULL))
+      !CompatInitOnceExecuteOnce(&init__once, init__once_callback, NULL, NULL))
     /* `InitOnceExecuteOnce()` itself is infallible, and it doesn't set any
      * error code when the once-callback returns FALSE. We return -1 here to
      * indicate that global initialization failed; the failing init function is
@@ -914,6 +1775,11 @@ typedef FARPROC nt__fn_ptr_cast_t;
 NT_NTDLL_IMPORT_LIST(X)
 #undef X
 
+WEPOLL_INTERNAL NTSTATUS(NTAPI* NtCancelIoFileEx)(
+    HANDLE FileHandle,
+    PIO_STATUS_BLOCK IoRequestToCancel,
+    PIO_STATUS_BLOCK IoStatusBlock) = NULL;
+
 int nt_global_init(void) {
   HMODULE ntdll;
   FARPROC fn_ptr;
@@ -929,6 +1795,28 @@ int nt_global_init(void) {
   name = (return_type(attributes*) parameters)(nt__fn_ptr_cast_t) fn_ptr;
   NT_NTDLL_IMPORT_LIST(X)
 #undef X
+
+  fn_ptr = GetProcAddress(ntdll, "NtCancelIoFileEx");
+  if (fn_ptr != NULL) {
+    NtCancelIoFileEx = (NTSTATUS(NTAPI*)(HANDLE,
+                                         PIO_STATUS_BLOCK,
+                                         PIO_STATUS_BLOCK))(nt__fn_ptr_cast_t) fn_ptr;
+  } else {
+    IO_STATUS_BLOCK iosb;
+    NTSTATUS status = NtCreateFile(&afd__cancel_device_handle,
+                                   GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+                                   &afd__device_attributes,
+                                   &iosb,
+                                   NULL,
+                                   0,
+                                   FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   FILE_OPEN,
+                                   0,
+                                   NULL,
+                                   0);
+    if (status != STATUS_SUCCESS)
+      return_set_error(-1, RtlNtStatusToDosError(status));
+  }
 
   return 0;
 }
@@ -1228,7 +2116,10 @@ static inline int port__feed_events(port_state_t* port_state,
   for (i = 0; i < iocp_event_count; i++) {
     IO_STATUS_BLOCK* io_status_block =
         (IO_STATUS_BLOCK*) iocp_events[i].lpOverlapped;
-    struct epoll_event* ev = &epoll_events[epoll_event_count];
+    struct epoll_event* ev;
+    if (io_status_block == NULL)
+      continue;
+    ev = &epoll_events[epoll_event_count];
 
     epoll_event_count += sock_feed_event(port_state, io_status_block, ev);
   }
@@ -1250,7 +2141,7 @@ static inline int port__poll(port_state_t* port_state,
 
   LeaveCriticalSection(&port_state->lock);
 
-  BOOL r = GetQueuedCompletionStatusEx(port_state->iocp_handle,
+  BOOL r = CompatGetQueuedCompletionStatusEx(port_state->iocp_handle,
                                        iocp_events,
                                        maxevents,
                                        &completion_count,
@@ -1295,7 +2186,7 @@ int port_wait(port_state_t* port_state,
   /* Compute the timeout for GetQueuedCompletionStatus, and the wait end
    * time, if the user specified a timeout other than zero or infinite. */
   if (timeout > 0) {
-    due = GetTickCount64() + (uint64_t) timeout;
+    due = CompatGetTickCount64() + (uint64_t) timeout;
     gqcs_timeout = (DWORD) timeout;
   } else if (timeout == 0) {
     gqcs_timeout = 0;
@@ -1319,7 +2210,7 @@ int port_wait(port_state_t* port_state,
       continue; /* When timeout is negative, never time out. */
 
     /* Update time. */
-    now = GetTickCount64();
+    now = CompatGetTickCount64();
 
     /* Do not allow the due time to be in the past. */
     if (now >= due) {
@@ -1654,6 +2545,7 @@ static inline int sock__cancel_poll(sock_state_t* sock_state) {
   assert(sock_state->poll_status == SOCK__POLL_PENDING);
 
   if (afd_cancel_poll(poll_group_get_afd_device_handle(sock_state->poll_group),
+                      sock_state->base_socket,
                       &sock_state->io_status_block) < 0)
     return -1;
 
@@ -1824,7 +2716,7 @@ int sock_update(port_state_t* port_state, sock_state_t* sock_state) {
 
   } else if (sock_state->poll_status == SOCK__POLL_IDLE) {
     /* No poll operation is pending; start one. */
-    sock_state->poll_info.Exclusive = FALSE;
+    sock_state->poll_info.Exclusive = (NtCancelIoFileEx == NULL) ? TRUE : FALSE;
     sock_state->poll_info.NumberOfHandles = 1;
     sock_state->poll_info.Timeout.QuadPart = INT64_MAX;
     sock_state->poll_info.Handles[0].Handle = (HANDLE) sock_state->base_socket;
@@ -1934,7 +2826,7 @@ tree_node_t* sock_state_to_tree_node(sock_state_t* sock_state) {
 
 void ts_tree_init(ts_tree_t* ts_tree) {
   tree_init(&ts_tree->tree);
-  InitializeSRWLock(&ts_tree->lock);
+  CompatInitializeSRWLock(&ts_tree->lock);
 }
 
 void ts_tree_node_init(ts_tree_node_t* node) {
@@ -1945,9 +2837,9 @@ void ts_tree_node_init(ts_tree_node_t* node) {
 int ts_tree_add(ts_tree_t* ts_tree, ts_tree_node_t* node, uintptr_t key) {
   int r;
 
-  AcquireSRWLockExclusive(&ts_tree->lock);
+  CompatAcquireSRWLockExclusive(&ts_tree->lock);
   r = tree_add(&ts_tree->tree, &node->tree_node, key);
-  ReleaseSRWLockExclusive(&ts_tree->lock);
+  CompatReleaseSRWLockExclusive(&ts_tree->lock);
 
   return r;
 }
@@ -1964,7 +2856,7 @@ static inline ts_tree_node_t* ts_tree__find_node(ts_tree_t* ts_tree,
 ts_tree_node_t* ts_tree_del_and_ref(ts_tree_t* ts_tree, uintptr_t key) {
   ts_tree_node_t* ts_tree_node;
 
-  AcquireSRWLockExclusive(&ts_tree->lock);
+  CompatAcquireSRWLockExclusive(&ts_tree->lock);
 
   ts_tree_node = ts_tree__find_node(ts_tree, key);
   if (ts_tree_node != NULL) {
@@ -1972,7 +2864,7 @@ ts_tree_node_t* ts_tree_del_and_ref(ts_tree_t* ts_tree, uintptr_t key) {
     reflock_ref(&ts_tree_node->reflock);
   }
 
-  ReleaseSRWLockExclusive(&ts_tree->lock);
+  CompatReleaseSRWLockExclusive(&ts_tree->lock);
 
   return ts_tree_node;
 }
@@ -1980,13 +2872,13 @@ ts_tree_node_t* ts_tree_del_and_ref(ts_tree_t* ts_tree, uintptr_t key) {
 ts_tree_node_t* ts_tree_find_and_ref(ts_tree_t* ts_tree, uintptr_t key) {
   ts_tree_node_t* ts_tree_node;
 
-  AcquireSRWLockShared(&ts_tree->lock);
+  CompatAcquireSRWLockShared(&ts_tree->lock);
 
   ts_tree_node = ts_tree__find_node(ts_tree, key);
   if (ts_tree_node != NULL)
     reflock_ref(&ts_tree_node->reflock);
 
-  ReleaseSRWLockShared(&ts_tree->lock);
+  CompatReleaseSRWLockShared(&ts_tree->lock);
 
   return ts_tree_node;
 }
@@ -2277,7 +3169,16 @@ SOCKET ws_get_base_socket(SOCKET socket) {
     base_socket = ws__ioctl_get_bsp_socket(socket, SIO_BSP_HANDLE_POLL);
     if (base_socket != INVALID_SOCKET && base_socket != socket)
       socket = base_socket;
-    else
+    else {
+      int sock_type = 0;
+      int sock_type_len = sizeof(sock_type);
+      if (getsockopt(socket,
+                     SOL_SOCKET,
+                     SO_TYPE,
+                     (char*) &sock_type,
+                     &sock_type_len) == 0)
+        return socket;
       return_set_error(INVALID_SOCKET, error);
+    }
   }
 }

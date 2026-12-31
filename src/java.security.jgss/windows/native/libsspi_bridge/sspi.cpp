@@ -49,6 +49,96 @@
 #define SECURITY_WIN32
 #include <sspi.h>
 
+// CompareStringEx
+static __inline int WINAPI
+CompatCompareStringEx_Fallback(
+    LPCWSTR lpLocaleName,
+    DWORD dwCmpFlags,
+    LPCWCH lpString1,
+    int cchCount1,
+    LPCWCH lpString2,
+    int cchCount2,
+    LPNLSVERSIONINFO lpVersionInformation,
+    LPVOID lpReserved,
+    LPARAM lParam)
+{
+    LCID lcid;
+
+    if (lpVersionInformation != NULL || lpReserved != NULL || lParam != 0) {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
+    }
+
+    if (lpLocaleName == NULL) {
+        lcid = LOCALE_USER_DEFAULT;
+    } else if (lstrcmpW(lpLocaleName, LOCALE_NAME_SYSTEM_DEFAULT) == 0) {
+        lcid = LOCALE_SYSTEM_DEFAULT;
+    } else if (lstrcmpW(lpLocaleName, LOCALE_NAME_INVARIANT) == 0) {
+        lcid = LOCALE_INVARIANT;
+    } else {
+        SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+        return 0;
+    }
+
+    return CompareStringW(lcid, dwCmpFlags, lpString1, cchCount1, lpString2, cchCount2);
+}
+
+static __inline int WINAPI
+CompatCompareStringEx(
+    LPCWSTR lpLocaleName,
+    DWORD dwCmpFlags,
+    LPCWCH lpString1,
+    int cchCount1,
+    LPCWCH lpString2,
+    int cchCount2,
+    LPNLSVERSIONINFO lpVersionInformation,
+    LPVOID lpReserved,
+    LPARAM lParam)
+{
+    typedef int (WINAPI *PFN_CompareStringEx)(
+        LPCWSTR, DWORD, LPCWCH, int, LPCWCH, int, LPNLSVERSIONINFO, LPVOID, LPARAM);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_CompareStringEx pCompareStringEx = NULL;
+    PFN_CompareStringEx fn = __atomic_load_n(&pCompareStringEx, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_CompareStringEx resolved = hKernel32
+            ? (PFN_CompareStringEx)(void (*)(void))GetProcAddress(hKernel32, "CompareStringEx")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatCompareStringEx_Fallback;
+        }
+
+        __atomic_store_n(&pCompareStringEx, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pCompareStringEx = NULL;
+    PFN_CompareStringEx fn = (PFN_CompareStringEx)pCompareStringEx;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "CompareStringEx")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatCompareStringEx_Fallback;
+        }
+
+        InterlockedExchangePointer(&pCompareStringEx, resolved);
+        fn = (PFN_CompareStringEx)resolved;
+    }
+#endif
+
+    return fn(lpLocaleName, dwCmpFlags,
+              lpString1, cchCount1, lpString2, cchCount2,
+              lpVersionInformation, lpReserved, lParam);
+}
+// end CompareStringEx
+
 // Otherwise an exception will be thrown
 #define new new (std::nothrow)
 
@@ -482,7 +572,7 @@ gss_compare_name(OM_uint32 *minor_status,
     // Note: the default name concept is not used here.
     // Principal names on Windows are case-insensitive, both user name
     // and service principal name.
-    if (CompareStringEx(LOCALE_NAME_SYSTEM_DEFAULT, NORM_IGNORECASE,
+    if (CompatCompareStringEx(LOCALE_NAME_SYSTEM_DEFAULT, NORM_IGNORECASE,
             n1, l1, n2, l1, NULL, NULL, 0) == CSTR_EQUAL) {
         *name_equal = 1;
     }

@@ -453,6 +453,14 @@ define SetupJdkNativeCompilationBody
   # This is a workaround to keep existing behavior
   $1_LDFLAGS += $$($1_APPEND_LDFLAGS)
 
+  ifeq ($(TOOLCHAIN_TYPE), microsoft)
+    ifeq ($$($1_TYPE), EXECUTABLE)
+      ifneq ($$(filter javaw jconsole jaccessinspector jaccessinspector-32 jaccesswalker jaccesswalker-32 jpackageapplauncherw msiwrapper, $$($1_NAME)), )
+        $1_LDFLAGS := $$(subst -subsystem:console,-subsystem:windows,$$($1_LDFLAGS))
+      endif
+    endif
+  endif
+
   # Since we reuse the rule name ($1), all our arguments will pass through.
   # We lose in transparency, but gain in brevity in this call...
   $$(eval $$(call SetupNativeCompilation, $1))

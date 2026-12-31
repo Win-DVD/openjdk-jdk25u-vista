@@ -31,6 +31,60 @@
 #include "concurrentTestRunner.inline.hpp"
 #include "unittest.hpp"
 
+// GetLargePageMinimum
+static __inline SIZE_T WINAPI
+CompatGetLargePageMinimum_Fallback(void)
+{
+    return 0;
+}
+
+static __inline SIZE_T WINAPI
+CompatGetLargePageMinimum(void)
+{
+    typedef SIZE_T (WINAPI *PFN_GetLargePageMinimum)(void);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetLargePageMinimum pGetLargePageMinimum = NULL;
+    PFN_GetLargePageMinimum fn =
+        __atomic_load_n(&pGetLargePageMinimum, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetLargePageMinimum resolved = hKernel32
+            ? (PFN_GetLargePageMinimum)(void (*)(void))GetProcAddress(
+                  hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetLargePageMinimum_Fallback;
+        }
+
+        __atomic_store_n(&pGetLargePageMinimum, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetLargePageMinimum = NULL;
+    PFN_GetLargePageMinimum fn =
+        (PFN_GetLargePageMinimum)pGetLargePageMinimum;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetLargePageMinimum")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetLargePageMinimum_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetLargePageMinimum, resolved);
+        fn = (PFN_GetLargePageMinimum)resolved;
+    }
+#endif
+
+    return fn();
+}
+// end GetLargePageMinimum
+
 namespace {
   class MemoryReleaser {
     char* const _ptr;
@@ -734,7 +788,7 @@ TEST_VM(os_windows, large_page_init_multiple_sizes) {
   FLAG_SET_CMDLINE(EnableAllLargePageSizesForWindows, true);
 
   // Determine the minimum page size
-  const size_t min_size = GetLargePageMinimum();
+  const size_t min_size = CompatGetLargePageMinimum();
 
   // End the test if GetLargePageMinimum returns 0
   if (min_size == 0) {
@@ -789,7 +843,7 @@ TEST_VM(os_windows, large_page_init_decide_size) {
 
   // Test for large page support
   size_t decided_size = os::win32::large_page_init_decide_size();
-  size_t min_size = GetLargePageMinimum();
+  size_t min_size = CompatGetLargePageMinimum();
   if (min_size == 0) {
     EXPECT_EQ(decided_size, 0) << "Expected decided size to be 0 when large page is not supported by the processor";
     return;

@@ -337,12 +337,12 @@ class os: AllStatic {
   // For example, on Linux, "available" memory (`MemAvailable` in `/proc/meminfo`) is greater
   // than "free" memory (`MemFree` in `/proc/meminfo`) because Linux can free memory
   // aggressively (e.g. clear caches) so that it becomes available.
-  [[nodiscard]] static bool available_memory(physical_memory_size_type& value);
-  [[nodiscard]] static bool used_memory(physical_memory_size_type& value);
-  [[nodiscard]] static bool free_memory(physical_memory_size_type& value);
+  static bool available_memory(physical_memory_size_type& value);
+  static bool used_memory(physical_memory_size_type& value);
+  static bool free_memory(physical_memory_size_type& value);
 
-  [[nodiscard]] static bool total_swap_space(physical_memory_size_type& value);
-  [[nodiscard]] static bool free_swap_space(physical_memory_size_type& value);
+  static bool total_swap_space(physical_memory_size_type& value);
+  static bool free_swap_space(physical_memory_size_type& value);
 
   static physical_memory_size_type physical_memory();
   static bool has_allocatable_memory_limit(size_t* limit);

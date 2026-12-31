@@ -1,19 +1,35 @@
-# Welcome to OpenJDK 25 Updates!
+Java 25 modified to work with Windows Vista/XP. This build will work on unmodified Vista/XP and networking (specifically in Minecraft*) works now.
 
-The JDK 25 Updates project uses two GitHub repositories.
-Updates are continuously developed in the repository [jdk25u-dev](https://github.com/openjdk/jdk25u-dev). This is the repository usually targeted by contributors.
-The [jdk25u](https://github.com/openjdk/jdk25u) repository is used for rampdown of the update releases of jdk25u and only accepts critical changes that must make the next release during rampdown. (You probably do not want to target jdk25u).
+Example 64-bit build command:
 
-For more OpenJDK 25 updates specific information such as timelines and contribution guidelines see the [project wiki page](https://wiki.openjdk.org/display/JDKUpdates/JDK+25u/).
+```bash configure --with-target-bits=64 --with-toolchain-version=2017```
 
+You can also download a pre-compiled release in the releases section.
 
-For build instructions please see the
-[online documentation](https://openjdk.org/groups/build/doc/building.html),
-or either of these files:
+fair notice: If you want to play Minecraft 1.21+, LWJGL 3.3.3 is incompatible with stock Vista by default. You can use a launcher like "Prism Launcher" to replace the OpenAL.dll with the one from LWJGL 3.3.1, or apply this Java argument to your current launcher:
 
-- [doc/building.html](doc/building.html) (html version)
-- [doc/building.md](doc/building.md) (markdown version)
+```-Dorg.lwjgl.openal.libname=C:\YourFilePathWithTheOpenALFileGoesHere\OpenAL.dll```
 
-See <https://openjdk.org/> for more information about the OpenJDK
-Community and the JDK and see <https://bugs.openjdk.org> for JDK issue
-tracking.
+Another thing, this is targeting unmodified Windows Vista. The Vista extended kernel could cause issues with this that would otherwise not happen on a stock Vista system.
+Compatibility is not guaranteed with the extended kernel installed.
+
+------------------------------------
+*SPECIFIC INFORMATION TO XP
+
+It requires SP2 or higher to run due to MSVC 2017 compiler.<br>
+OpenJDK 25 has depreciated Windows x86 builds. So there is not one here. (for now)<br>
+When compiling, you must use a UCRTBASE that is compatible with XP. I suggest using one from 10.0.10586.212 SDK.<br>
+
+<br>
+
+It's also worth mentioning that Minecraft 1.21+ on XP is not stable due to LWJGL native DLLs breaking on XP.<br>
+Older OpenAL alone is not enough on XP.<br>
+There may be a workaround to get it launched (I was able to get it to work sometimes with ```-Dorg.lwjgl.system.allocator=system```) It is not stable. Likely due to lwjgl_stb.dll failing on XP.
+
+------------------------------------
+
+If you need to contact me for any reason, my Discord server is your best bet.
+
+- **My website**: https://win-games.uk/
+- **My Discord**: https://discord.gg/KMAq2mVaXp
+- **My email**: windvd@win-games.uk

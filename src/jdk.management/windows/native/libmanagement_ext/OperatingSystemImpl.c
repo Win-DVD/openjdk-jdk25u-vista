@@ -55,6 +55,78 @@
 typedef unsigned __int32 juint;
 typedef unsigned __int64 julong;
 
+// GetTickCount64
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64_Fallback(void)
+{
+#if defined(_M_IX86) || defined(_M_X64) || defined(__i386__) || defined(__x86_64__)
+    typedef struct {
+        ULONG LowPart;
+        LONG High1Time;
+        LONG High2Time;
+    } COMPAT_KSYSTEM_TIME;
+
+    const volatile COMPAT_KSYSTEM_TIME *interruptTime =
+        (const volatile COMPAT_KSYSTEM_TIME *)(ULONG_PTR)0x7FFE0008;
+    LONG high1, high2;
+    ULONG low;
+
+    do {
+        high1 = interruptTime->High1Time;
+        low   = interruptTime->LowPart;
+        high2 = interruptTime->High2Time;
+    } while (high1 != high2);
+
+    return ((((ULONGLONG)(ULONG)high1) << 32) | (ULONGLONG)low) / 10000ULL;
+#else
+    return (ULONGLONG)GetTickCount();
+#endif
+}
+
+static __inline ULONGLONG WINAPI
+CompatGetTickCount64(void)
+{
+    typedef ULONGLONG (WINAPI *PFN_GetTickCount64)(VOID);
+#if defined(__GNUC__) && (__GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 7))
+    static PFN_GetTickCount64 pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = __atomic_load_n(&pGetTickCount64, __ATOMIC_ACQUIRE);
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PFN_GetTickCount64 resolved = hKernel32
+            ? (PFN_GetTickCount64)(void (*)(void))GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = CompatGetTickCount64_Fallback;
+        }
+
+        __atomic_store_n(&pGetTickCount64, resolved, __ATOMIC_RELEASE);
+        fn = resolved;
+    }
+#else
+    static PVOID volatile pGetTickCount64 = NULL;
+    PFN_GetTickCount64 fn = (PFN_GetTickCount64)pGetTickCount64;
+
+    if (fn == NULL) {
+        HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+        PVOID resolved = hKernel32
+            ? (PVOID)GetProcAddress(hKernel32, "GetTickCount64")
+            : NULL;
+
+        if (resolved == NULL) {
+            resolved = (PVOID)CompatGetTickCount64_Fallback;
+        }
+
+        InterlockedExchangePointer(&pGetTickCount64, resolved);
+        fn = (PFN_GetTickCount64)resolved;
+    }
+#endif
+
+    return fn();
+}
+// end GetTickCount64
+
 static void set_low(jlong* value, jint low) {
     *value &= (jlong)0xffffffff << 32;
     *value |= (jlong)(julong)(juint)low;
@@ -993,7 +1065,7 @@ bindPdhFunctionPointers(HMODULE h) {
  */
 static int
 getPerformanceData(UpdateQueryP query, HCOUNTER c, PDH_FMT_COUNTERVALUE* value, DWORD format) {
-    uint64_t now = GetTickCount64();
+    uint64_t now = CompatGetTickCount64();
 
     /*
      * Need to limit how often we update the query
