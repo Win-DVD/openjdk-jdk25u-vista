@@ -65,7 +65,8 @@ import sun.awt.AppContext;
 final class AnimationController implements ActionListener, PropertyChangeListener {
 
     private static final boolean VISTA_ANIMATION_DISABLED =
-                        Boolean.getBoolean("swing.disablevistaanimation");
+                        Boolean.getBoolean("swing.disablevistaanimation")
+                        || !WindowsLookAndFeel.isOnVista();
 
 
     private static final Object ANIMATION_CONTROLLER_KEY =
